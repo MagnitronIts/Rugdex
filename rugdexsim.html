@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rug DEX Simulator</title>
+<style>
+:root{--bg:#eef2f4;--card:#fff;--ink:#12212b;--mut:#5d7280;--line:#d3dde3;--ok:#0a7d6e;--bad:#c0392b;--gold:#a8680f;--ln:#12212b;color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d181e;--card:#14232b;--ink:#e3edf1;--mut:#8ba2af;--line:#26394344;--ok:#3ec9b3;--bad:#ff7a6b;--gold:#e8b04a;--ln:#e3edf1;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 ui-sans-serif,system-ui,"Segoe UI",sans-serif;padding:14px}
+h1{font:700 22px/1.2 Georgia,"Times New Roman",serif;margin:0 0 2px}p.s{margin:0 0 12px;color:var(--mut)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}label{display:flex;flex-direction:column;font-size:12px;color:var(--mut);gap:3px}
+select,input{font:inherit;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);width:112px}
+button{font:inherit;font-weight:600;padding:8px 12px;border:1px solid var(--ink);border-radius:6px;background:var(--ink);color:var(--bg);cursor:pointer}
+button.g{background:transparent;color:var(--ink)}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.st{display:inline-block;padding:3px 10px;border-radius:99px;font-weight:700;font-size:13px;border:1px solid currentColor}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:10px}
+.tiles div{border:1px solid var(--line);border-radius:8px;padding:8px}.tiles b{display:block;font-size:18px}.tiles span{font-size:12px;color:var(--mut)}
+svg{width:100%;height:auto;display:block}.sc{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:right;padding:4px 6px;border-bottom:1px solid var(--line)}th:first-child,td:first-child{text-align:left}
+#log{font-size:13px;max-height:170px;overflow:auto;margin:0;padding-left:16px;color:var(--mut)}#log li:first-child{color:var(--ink)}
+</style></head><body>
+<h1>Rug DEX simulator</h1>
+<p class="s">Create a pool, then watch simulated wallets buy every 5 seconds. One tick = 5 simulated minutes for gate hold times.</p>
+<div class="card"><div class="row">
+<label>Tier<select id="tier"><option>Lite</option><option selected>Max</option><option>Pro</option></select></label>
+<label id="sl">Seed USDT<input id="seed" type="number" value="500"></label>
+<label>Buy per tick (USDT)<input id="amt" type="number" value="150"></label>
+<label>Speed<select id="spd"><option value="1">1x (5 s)</option><option value="5">5x</option><option value="25">25x</option></select></label>
+<button id="mk">Create pool</button><button id="go" class="g">Start</button><button id="sell" class="g">Sell attempt</button>
+<label style="flex-direction:row;align-items:center;gap:6px"><input id="rs" type="checkbox" style="width:auto">Random sellers</label>
+</div></div>
+<div class="card"><span class="st" id="badge">No pool</span> <span id="nxt" style="color:var(--mut);font-size:13px"></span>
+<div class="sc"><svg id="ch" viewBox="0 0 640 260" role="img" aria-label="Market cap over time with sell gate levels"></svg></div>
+<div class="tiles" id="tiles"></div><p class="s" style="margin:8px 0 0">All AMM pricing uses actual reserves only. The 1% fee stays in the pool; market cap is current spot price × 1 billion total supply. The first sell phase closes when market cap rises through the next phase's close level; later phases close when market cap falls back to their own close level. A sale that breaches the active close level forfeits 30% of requested tokens to holder rewards. The next window opens only after its own market-cap threshold and hold time are met. At graduation, the 5% fee is deducted and the remaining USDT is shown separately as locked on DeDust.</p></div>
+<div class="card"><div class="sc"><table><thead><tr><th>Wallet</th><th>Total bought</th><th>Current tokens</th><th>Current value</th><th>Cost basis left</th><th>Age (ticks)</th><th>Pending rewards (tokens / USDT)</th><th>Action</th></tr></thead><tbody id="wal"></tbody></table></div><p class="s" style="margin:8px 0 0">Current value is an estimate using the pool spot price, before sell slippage or fees. Pause trading to enable manual wallet sells.</p></div>
+<div class="card"><ol id="log" reversed></ol></div>
+<script>
+const S=1e9,T={Lite:{m:1e3,sd:[50,500],w:[[5e3,3e3],[15e3,9e3]],g:5e4,p:.3,h:2},Max:{m:4e3,sd:[500,2e3],w:[[2e4,1e4],[5e4,25e3],[12e4,5e4]],g:15e4,p:.5,h:6},Pro:{m:2e4,sd:[2500,1e4],w:[[1e5,6e4],[3e5,18e4],[7e5,42e4]],g:1e6,p:.7,h:12}};
+const FEE=.01, SELL_FORFEIT=.30; // 30% of a penalized sell is forfeited to the holder reward pot
+const $=i=>document.getElementById(i);let s=null,tm=null;
+const usd=v=>'$'+(Math.abs(v)>=1e6?(v/1e6).toFixed(2)+'M':Math.abs(v)>=1e3?(v/1e3).toFixed(1)+'k':v.toFixed(v<10?4:2));
+const tok=v=>(v/1e6).toFixed(2)+'M';
+const priceFmt=v=>'$'+(v<0.01?v.toFixed(10):v<1?v.toFixed(6):v.toFixed(4));
+// Phase 0 closes at the next phase's floor; later phases close at their own floor.
+function closeLevel(index=s?.w??0){
+  if(!s)return 0;
+  const row=s.c.w[index];
+  if(!row)return 0;
+  return index===0&&s.c.w[1]?s.c.w[1][1]:row[1];
+}
+
+const spot=()=>s&&s.x>0?s.y/s.x:0;
+const mc=()=>spot()*S;
+const tokenSideValue=()=>s.x*spot();
+const liquidity=()=>s.y+tokenSideValue();
+const finiteNonNegative=v=>Number.isFinite(v)&&v>=-1e-8;
+function log(t){s.lg.unshift(t);s.lg.length=Math.min(s.lg.length,40)}
+function setTier(){const c=T[$('tier').value];$('seed').min=c.sd[0];$('seed').max=c.sd[1];$('seed').value=c.sd[0]*(c.sd[0]<100?2:1);$('amt').value=Math.round($('seed').value*.3)}
+$('tier').onchange=setTier;
+
+function assertPool(){
+  if(!s)return;
+  if(!finiteNonNegative(s.x)||!finiteNonNegative(s.y))throw new Error('AMM reserve invariant failed: negative or invalid reserve.');
+  if(s.x>S+1e-6)throw new Error('AMM token reserve exceeds total supply.');
+}
+function make(){
+  pause();
+  const n=$('tier').value,c=T[n];
+  const sd=Math.min(c.sd[1],Math.max(c.sd[0],+$('seed').value||c.sd[0]));
+  $('seed').value=sd;
+  // Pair only the creator's real USDT deposit with tokens. Unpaired supply is outside the pool.
+  const tokenReserve=sd*S/c.m;
+  s={n,c,seed:sd,x:tokenReserve,y:sd,w:0,st:'locked',hold:0,pot:0,
+    fee:0,feeBuy:0,feeSell:0,rewardDistributedTokens:0,rewardDistributedUSDT:0,hist:[c.m],lg:[],done:null,trades:0,
+    graduationMarketCap:null,graduationFee:0,lockedUSDT:0,buySeq:0,closedAfterBuySeq:0,
+    w6:Array.from({length:10},()=>({t:0,c:0,bought:0,a:0,p:0}))};
+  log(`${n} pool created with ${usd(sd)} actual USDT and ${tok(tokenReserve)} paired tokens. Opening price ${usd(spot())}; opening market cap ${usd(mc())}. No virtual reserve.`);
+  assertPool();draw();
+}
+
+// Fee model: the trader's full input enters its respective reserve, while the
+// output is priced using input*(1-fee). Thus the fee remains in the AMM and
+// increases the constant product; cumulative fee counters are informational
+// and are NOT added to reserves a second time.
+function buy(i,a){
+  if(!(a>0)||!s||s.done||s.x<=0||s.y<=0)return 0;
+  const w=s.w6[i],x0=s.x,y0=s.y,effectiveIn=a*(1-FEE);
+  const out=x0*effectiveIn/(y0+effectiveIn);
+  if(!Number.isFinite(out)||out<=0||out>=x0)return 0;
+  s.x=x0-out;
+  s.y=y0+a; // Gross input enters pool; the 1% fee is retained in this reserve.
+  s.feeBuy+=a*FEE;s.fee+=a*FEE;
+  s.buySeq++;
+  w.t+=out;w.c+=a;w.bought+=a;
+  if(s.pot>0){
+    const rel=s.pot*Math.min(1,effectiveIn/s.y);
+    let W=0;s.w6.forEach((o,j)=>{if(j!==i)W+=o.t*o.a});
+    if(W>0){
+      s.w6.forEach((o,j)=>{if(j!==i)o.p+=rel*o.t*o.a/W});
+      s.pot-=rel;s.rewardDistributedTokens+=rel;s.rewardDistributedUSDT+=rel*spot();
+      log(`Buy distributed ${tok(rel)} reward tokens (${usd(rel*spot())} at distribution price) to loyal holders`)
+    }
+  }
+  assertPool();log(`Wallet ${i+1} bought ${usd(a)} → ${tok(out)} tokens (1% fee retained in pool)`);
+  return out;
+}
+function quoteSell(tokenIn){
+  if(!s||tokenIn<=0||s.x<=0||s.y<=0||tokenIn>S-s.x)return 0;
+  const effectiveIn=tokenIn*(1-FEE);
+  return s.y*effectiveIn/(s.x+effectiveIn);
+}
+function priceAfterSell(tokenIn){
+  const out=quoteSell(tokenIn);
+  return (s.y-out)/(s.x+tokenIn);
+}
+function maxSellAtFloor(maxTokens,floorMc){
+  const floorPrice=floorMc/S;
+  if(priceAfterSell(maxTokens)>=floorPrice)return maxTokens;
+  let lo=0,hi=maxTokens;
+  for(let j=0;j<60;j++){const mid=(lo+hi)/2;if(priceAfterSell(mid)>=floorPrice)lo=mid;else hi=mid}
+  return lo;
+}
+function sell(i,fr){
+  if(!s||s.done)return;
+  const w=s.w6[i];if(w.t<=0)return;
+  const wasOpen=s.st==='open',cf=s.c.w[s.w]||[0,0];
+  const requested=Math.min(w.t,Math.max(0,w.t*fr));
+  let pen=0,sellTokens=requested,breach=false;
+
+  // Test against the progressive close level before applying the penalty.
+  // A sale that crosses it closes this window and forfeits 30% of requested tokens.
+  if(wasOpen&&closeLevel()>0){
+    const floorPrice=closeLevel()/S;
+    const testTokens=Math.min(requested,Math.max(0,S-s.x));
+    breach=testTokens>0&&priceAfterSell(testTokens)<floorPrice;
+  }
+  if(!wasOpen||breach){
+    pen=requested*SELL_FORFEIT;
+    sellTokens=requested-pen;
+  }
+  sellTokens=Math.min(sellTokens,Math.max(0,S-s.x));
+  if(sellTokens<=0){log(`Wallet ${i+1} sell blocked: insufficient token capacity in the pool`);return}
+
+  const x0=s.x,y0=s.y,effectiveTokens=sellTokens*(1-FEE);
+  const out=y0*effectiveTokens/(x0+effectiveTokens);
+  if(!Number.isFinite(out)||out<=0||out>y0){log('Sell blocked: insufficient actual USDT reserve.');return}
+  const noFeeOut=y0*sellTokens/(x0+sellTokens);
+  const feeValue=Math.max(0,noFeeOut-out);
+  // Gross tokens sold enter the pool; only net USDT leaves the real reserve.
+  s.x=x0+sellTokens;s.y=y0-out;
+  s.feeSell+=feeValue;s.fee+=feeValue;
+  const disposed=pen+sellTokens,frac=Math.min(1,disposed/w.t);
+  w.t=Math.max(0,w.t-disposed);w.c*=1-frac;
+  if(pen>0)s.pot+=pen;
+  s.pot+=w.p;w.p=0;w.a=0;
+  assertPool();
+
+  if(breach){
+    const breachedFloor=closeLevel(s.w);
+    s.st='closed';s.w++;s.hold=0;s.closedAfterBuySeq=s.buySeq;
+    log(`Floor breached: sale would have pushed market cap below ${usd(breachedFloor)}. Sell window CLOSED; ${tok(pen)} tokens (30%) forfeited to holder rewards and ${tok(sellTokens)} sold for ${usd(out)} net.`);
+  }else if(!wasOpen){
+    log(`Wallet ${i+1} sold ${tok(sellTokens)} tokens for ${usd(out)} net; ${tok(pen)} tokens (30%) forfeited to holder rewards while sells were closed.`);
+  }else{
+    log(`Wallet ${i+1} sold ${tok(sellTokens)} tokens for ${usd(out)} net; ${usd(feeValue)} AMM fee retained (sell window open).`);
+  }
+}
+function tick(){
+  if(!s||s.done)return;
+  s.w6.forEach(w=>{if(w.t>0)w.a++});
+  let buyer=s.trades<3?s.trades:3+Math.floor(Math.random()*7);
+  buy(buyer,+$('amt').value||10);s.trades++;
+  if($('rs').checked&&Math.random()<.35){
+    const h=s.w6.map((w,i)=>w.t>0?i:-1).filter(i=>i>=0);
+    if(h.length)sell(h[Math.floor(Math.random()*h.length)],.3);
+  }
+  gate(true);s.hist.push(mc());if(s.hist.length>160)s.hist.shift();draw();
+}
+function graduate(){
+  if(s.done)return;
+  const marketCapAtGraduation=mc(),actualReserve=s.y;
+  const fee=actualReserve*.05,locked=actualReserve-fee;
+  // The fee is paid out of the real quote reserve; the balance is transferred
+  // out of the AMM and recorded as externally locked on DeDust.
+  s.graduationMarketCap=marketCapAtGraduation;
+  s.graduationFee=fee;s.lockedUSDT=locked;
+  s.y=0;
+  s.done={marketCap:marketCapAtGraduation,real:actualReserve,fee,locked};
+  s.st='grad';pause();
+  log(`Graduated at ${usd(marketCapAtGraduation)}: ${usd(fee)} graduation fee deducted from actual pool USDT; ${usd(locked)} actual USDT locked on DeDust. Tokens are now freely transferable. Simulation stopped.`);
+  assertPool();draw();
+}
+function gate(buyTick=false){
+  if(!s||s.done)return;
+  const m=mc(),cf=s.c.w[s.w];
+  if(s.st==='open'&&cf){
+    const level=closeLevel(s.w);
+    // Phase 0 closes on the upward crossing of the next phase's floor.
+    // Later phases close on a downward return to their own floor.
+    const crossedClose=s.w===0 ? m>=level : m<=level;
+    if(crossedClose){
+      s.st='closed';s.w++;s.hold=0;s.closedAfterBuySeq=s.buySeq;
+      log(`Progressive close reached ${usd(level)} market cap. Sells CLOSED; next window opens only after buys hold above ${usd(s.c.w[s.w]?.[0]||0)} for ${s.c.h} ticks.`);
+    }
+  }else if(cf&&s.st!=='grad'&&buyTick&&s.buySeq>s.closedAfterBuySeq){
+    if(m>cf[0]){
+      if(++s.hold>=s.c.h){
+        s.st='open';
+        log(`Buys held market cap above ${usd(cf[0])} for ${s.c.h} ticks: sells are OPEN; progressive close level ${usd(closeLevel(s.w))}.`);
+      }
+    }else s.hold=0;
+  }
+  if(mc()>=s.c.g)graduate();
+}
+function draw(){
+  if(!s)return;
+  const m=mc(),cf=s.c.w[s.w];
+  $('badge').textContent={locked:'Buys only',closed:'Buys only',open:'Sells open',grad:'Graduated'}[s.st];
+  $('badge').style.color=s.st==='open'?'var(--ok)':s.st==='grad'?'var(--gold)':'var(--bad)';
+  $('nxt').textContent=s.st==='grad'?` graduated at ${usd(s.graduationMarketCap)}`:s.st==='open'?` close at ${usd(closeLevel(s.w))}`:cf?` next gate ${usd(cf[0])}, held ${s.hold}/${s.c.h} ticks`:'';
+  const lo=s.c.m*.8,hi=s.c.g*1.15,Y=v=>230-(Math.log(Math.max(v,lo)/lo)/Math.log(hi/lo))*210,X=i=>40+i/Math.max(s.hist.length-1,40)*590;let g='';
+  s.c.w.forEach(([o,c],i)=>{const close=i===0&&s.c.w[1]?s.c.w[1][1]:c;g+=`<line x1="40" x2="632" y1="${Y(o)}" y2="${Y(o)}" stroke="var(--ok)" stroke-dasharray="4 3"/><text x="42" y="${Y(o)-3}" font-size="10" fill="var(--ok)">opens ${usd(o)}</text><line x1="40" x2="632" y1="${Y(close)}" y2="${Y(close)}" stroke="var(--bad)" stroke-dasharray="2 4"/><text x="632" text-anchor="end" y="${Y(close)-3}" font-size="10" fill="var(--bad)">closes ${usd(close)}</text>`});
+  g+=`<line x1="40" x2="632" y1="${Y(s.c.g)}" y2="${Y(s.c.g)}" stroke="var(--gold)"/><text x="42" y="${Y(s.c.g)-3}" font-size="10" fill="var(--gold)">graduation ${usd(s.c.g)}</text>`;
+  g+=`<polyline fill="none" stroke="var(--ln)" stroke-width="2" points="${s.hist.map((v,i)=>X(i)+','+Y(v)).join(' ')}"/><text x="40" y="252" font-size="10" fill="var(--mut)">market cap, log scale</text>`;
+  $('ch').innerHTML=g;
+  const real=s.y,price=spot(),tokenValue=tokenSideValue(),liq=liquidity();
+  const tiles=[
+    [usd(m),'current market cap (spot × 1B supply)'],
+    [priceFmt(price),'current token price (USDT)'],
+    [usd(real),'actual USDT in AMM'],
+    [usd(tokenValue),'token reserve value (USDT)'],
+    [usd(liq),'total AMM liquidity'],
+    [tok(s.x),'tokens remaining in pool'],
+    [usd(s.fee),'cumulative AMM fees (USDT value)'],
+    [tok(s.rewardDistributedTokens),'total holder rewards distributed (tokens)'],
+    [usd(s.rewardDistributedUSDT),'total holder rewards distributed (USDT equivalent at distribution)']
+  ];
+  if(s.done)tiles.push([usd(s.graduationMarketCap),'market cap at graduation'],[usd(s.graduationFee),'graduation fee paid'],[usd(s.lockedUSDT),'USDT locked on DeDust']);
+  $('tiles').innerHTML=tiles.map(a=>`<div><b>${a[0]}</b><span>${a[1]}</span></div>`).join('');
+  $('wal').innerHTML=s.w6.map((w,i)=>`<tr><td>Wallet ${i+1}</td><td>${usd(w.bought)}</td><td>${tok(w.t)}</td><td>${usd(w.t*price)}</td><td>${usd(w.c)}</td><td>${w.a}</td><td>${tok(w.p)}<br><small>${usd(w.p*price)} USDT value</small><br><small>${priceFmt(price)} USDT/token</small></td><td><button class="g wallet-sell" data-wallet="${i}" ${tm||s.done||w.t<=0?'disabled':''}>Sell</button></td></tr>`).join('');
+  $('log').innerHTML=s.lg.map(t=>`<li>${t}</li>`).join('');
+}
+function pause(){clearInterval(tm);tm=null;$('go').textContent='Start';if(s)draw()}
+$('go').onclick=()=>{if(!s)make();if(tm)return pause();if(s.done)return;$('go').textContent='Pause';tm=setInterval(tick,5000/$('spd').value)};
+$('spd').onchange=()=>{if(tm){clearInterval(tm);tm=setInterval(tick,5000/$('spd').value)}};
+$('mk').onclick=make;
+$('wal').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-wallet]');
+  if(!btn||tm||!s||s.done)return;
+  const i=Number(btn.dataset.wallet);
+  if(!Number.isInteger(i)||!s.w6[i]||s.w6[i].t<=0)return;
+  sell(i,1);gate();s.hist.push(mc());draw();
+});
+$('sell').onclick=()=>{
+  if(!s||s.done)return;
+  const h=s.w6.map((w,i)=>w.t>0?i:-1).filter(i=>i>=0);
+  if(!h.length){log('No holder has tokens yet');draw();return}
+  sell(h[Math.floor(Math.random()*h.length)],.25);gate();s.hist.push(mc());draw();
+};
+setTier();make();
+</script></body></html>

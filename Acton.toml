@@ -1,0 +1,81 @@
+[package]
+name = "rugdex"
+description = "Rug DEX - TON token launchpad with AMM, progressive selling floors, holder rewards, and DeDust graduation"
+version = "0.1.0"
+license = "MIT"
+
+[toolchain]
+acton = "1.2.1"
+
+[contracts.RugJettonWallet]
+display-name = "RugJettonWallet"
+src = "contracts/RugJettonWallet.tolk"
+depends = []
+
+[contracts.RugJettonMinter]
+display-name = "RugJettonMinter"
+src = "contracts/RugJettonMinter.tolk"
+depends = ["RugJettonWallet"]
+
+[contracts.UnpairedEscrow]
+display-name = "UnpairedEscrow"
+src = "contracts/UnpairedEscrow.tolk"
+depends = []
+
+[contracts.LpLocker]
+display-name = "LpLocker"
+src = "contracts/LpLocker.tolk"
+depends = []
+
+[contracts.LaunchPool]
+display-name = "LaunchPool"
+src = "contracts/LaunchPool.tolk"
+depends = ["RugJettonWallet", "UnpairedEscrow", "LpLocker"]
+
+[contracts.LaunchpadFactory]
+display-name = "LaunchpadFactory"
+src = "contracts/LaunchpadFactory.tolk"
+depends = ["RugJettonMinter", "LaunchPool", "UnpairedEscrow", "LpLocker"]
+
+[contracts.DeDustLpWalletMock]
+display-name = "DeDustLpWalletMock"
+src = "contracts/dedust/DeDustLpWalletMock.tolk"
+depends = []
+
+[contracts.DeDustPoolMock]
+display-name = "DeDustPoolMock"
+src = "contracts/dedust/DeDustPoolMock.tolk"
+depends = ["DeDustLpWalletMock"]
+
+[contracts.DeDustLiquidityDepositMock]
+display-name = "DeDustLiquidityDepositMock"
+src = "contracts/dedust/DeDustLiquidityDepositMock.tolk"
+depends = []
+
+[contracts.DeDustNativeVaultMock]
+display-name = "DeDustNativeVaultMock"
+src = "contracts/dedust/DeDustNativeVaultMock.tolk"
+depends = ["DeDustLiquidityDepositMock", "DeDustPoolMock"]
+
+[contracts.DeDustJettonVaultMock]
+display-name = "DeDustJettonVaultMock"
+src = "contracts/dedust/DeDustJettonVaultMock.tolk"
+depends = ["DeDustLiquidityDepositMock", "DeDustPoolMock"]
+
+[contracts.DeDustFactoryMock]
+display-name = "DeDustFactoryMock"
+src = "contracts/dedust/DeDustFactoryMock.tolk"
+depends = ["DeDustNativeVaultMock", "DeDustJettonVaultMock", "DeDustPoolMock", "DeDustLiquidityDepositMock", "DeDustLpWalletMock"]
+
+[test]
+
+[fmt]
+width = 100
+ignore = []
+
+[import-mappings]
+acton = ".acton"
+contracts = "contracts"
+gen = "gen"
+tests = "tests"
+wrappers = "wrappers"

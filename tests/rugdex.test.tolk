@@ -1,0 +1,575 @@
+tolk 1.5
+
+import "@acton/build"
+import "@acton/emulation/testing"
+import "@acton/emulation/network"
+import "@acton/testing/expect"
+import "@contracts/LaunchpadFactory"
+import "@contracts/common/constants"
+import "@contracts/common/dedust_utils"
+import "@contracts/common/errors"
+import "@contracts/common/messages"
+import "@contracts/common/utils"
+import "@wrappers/DeDustFactoryMock.gen"
+import "@wrappers/DeDustLpWalletMock.gen"
+import "@wrappers/DeDustNativeVaultMock.gen"
+import "@wrappers/DeDustPoolMock.gen"
+import "@wrappers/LaunchPool.gen"
+import "@wrappers/LaunchpadFactory.gen"
+import "@wrappers/LpLocker.gen"
+import "@wrappers/RugJettonMinter.gen"
+import "@wrappers/RugJettonWallet.gen"
+import "@wrappers/UnpairedEscrow.gen"
+
+struct TestEnv {
+    admin: Treasury
+    treasuryAddr: address
+    dedustFactory: DeDustFactoryMock
+    dedustNativeVaultAddr: address
+    factory: LaunchpadFactory
+}
+
+fun setupEnv(): TestEnv {
+    testing.setNow(1700000000);
+    val admin = testing.treasury("admin");
+    val treasuryWallet = testing.treasury("protocol_treasury");
+
+    val dedustFactory = DeDustFactoryMock.fromStorage({ adminAddress: admin.address });
+    dedustFactory.deploy(admin.address, { value: grams("2") });
+
+    // Deploy DeDust Native Vault via DeDustFactoryMock
+    dedustFactory.sendDeDustCreateVault(
+        admin.address,
+        1,
+        DeDustAssetNative {},
+        { value: grams("0.5") },
+    );
+    val nativeVaultAddr = dedustFactory.getNativeVaultAddress();
+
+    val factoryCfg = FactoryConfig {
+        treasuryAddress: treasuryWallet.address,
+        dedustFactory: dedustFactory.address,
+        dedustNativeVault: nativeVaultAddr,
+    };
+    val dedustCodes = DeDustCodeConfig {
+        jettonVaultCode: build("DeDustJettonVaultMock"),
+        poolCode: build("DeDustPoolMock"),
+        lpWalletCode: build("DeDustLpWalletMock"),
+    };
+    val factory = LaunchpadFactory.fromStorage({
+        adminAddress: admin.address,
+        paused: false,
+        launchCount: 0,
+        config: factoryCfg.toCell(),
+        dedustCodes: dedustCodes.toCell(),
+    });
+    factory.deploy(admin.address, { value: grams("2") });
+
+    return {
+        admin,
+        treasuryAddr: treasuryWallet.address,
+        dedustFactory,
+        dedustNativeVaultAddr: nativeVaultAddr,
+        factory,
+    };
+}
+
+fun createLiteLaunch(env: TestEnv, creator: address, seedTon: coins): (LaunchPool, RugJettonMinter, UnpairedEscrow, LpLocker) {
+    val (_, _, _, _, _, nonce) = env.factory.getFactoryState();
+    val metadata = beginCell().storeUint(1, 32).endCell();
+    val (poolAddr, minterAddr, escrowAddr, lockerAddr) = env.factory.getLaunchAddresses(nonce, metadata);
+
+    env.factory.sendCreateLaunch(
+        creator,
+        100 + nonce,
+        TIER_LITE,
+        seedTon,
+        metadata,
+        { value: seedTon + LAUNCH_DEPLOY_GAS + GRADUATION_GAS_RESERVE + grams("0.5") },
+    );
+
+    return (
+        LaunchPool.fromAddress(poolAddr),
+        RugJettonMinter.fromAddress(minterAddr),
+        UnpairedEscrow.fromAddress(escrowAddr),
+        LpLocker.fromAddress(lockerAddr),
+    );
+}
+
+fun getWallet(minter: RugJettonMinter, owner: address): RugJettonWallet {
+    val addr = minter.getWalletAddress(owner);
+    return RugJettonWallet.fromAddress(addr);
+}
+
+fun makeEmptyPayload(): PayloadInline {
+    return PayloadInline { value: beginCell().endCell().beginParse() };
+}
+
+fun makeSellPayload(minTonOut: coins, deadline: uint64): PayloadInRef {
+    val cell = beginCell()
+        .storeCoins(minTonOut)
+        .storeUint(deadline, 64)
+        .endCell();
+    return PayloadInRef { value: cell as Cell<RemainingBitsAndRefs> };
+}
+
+get fun `test factory create launch and validation`() {
+    val env = setupEnv();
+    val creator = testing.treasury("creator");
+    val attacker = testing.treasury("attacker");
+
+    // Unauthorized pause fails
+    val pauseRes = env.factory.sendSetFactoryPaused(attacker.address, 1, true, { value: grams("0.2") });
+    expect(pauseRes).toHaveFailedTx({ to: env.factory.address, exitCode: Errors.NotAuthorized });
+
+    // Pause by admin works and blocks CreateLaunch
+    env.factory.sendSetFactoryPaused(env.admin.address, 2, true, { value: grams("0.2") });
+    val metadata = beginCell().storeUint(42, 32).endCell();
+    val pausedLaunch = env.factory.sendCreateLaunch(
+        creator.address,
+        3,
+        TIER_LITE,
+        100 * ONE_TON,
+        metadata,
+        { value: 105 * ONE_TON },
+    );
+    expect(pausedLaunch).toHaveFailedTx({ to: env.factory.address, exitCode: Errors.FactoryPaused });
+
+    // Unpause and test invalid tier / invalid seed
+    env.factory.sendSetFactoryPaused(env.admin.address, 4, false, { value: grams("0.2") });
+    val badTier = env.factory.sendCreateLaunch(creator.address, 5, 99, 100 * ONE_TON, metadata, { value: 105 * ONE_TON });
+    expect(badTier).toHaveFailedTx({ to: env.factory.address, exitCode: Errors.InvalidTier });
+
+    val badSeed = env.factory.sendCreateLaunch(creator.address, 6, TIER_LITE, 10 * ONE_TON, metadata, { value: 15 * ONE_TON });
+    expect(badSeed).toHaveFailedTx({ to: env.factory.address, exitCode: Errors.InvalidSeedAmount });
+
+    // Valid Lite launch with 100 TON seed -> 100M pool tokens, 900M escrow tokens, 1000 TON opening MC
+    val (pool, minter, escrow, locker) = createLiteLaunch(env, creator.address, 100 * ONE_TON);
+
+    val (phase, tierId, winIdx, tonRes, tokRes, unpaired, pot, alloc, _) = pool.getPoolState();
+    expect(phase).toEqual(PHASE_LOCKED);
+    expect(tierId).toEqual(TIER_LITE);
+    expect(winIdx).toEqual(0);
+    expect(tonRes).toEqual(100 * ONE_TON);
+    expect(tokRes).toEqual(100000000 * ONE_TOKEN);
+    expect(unpaired).toEqual(900000000 * ONE_TOKEN);
+    expect(pot).toEqual(0);
+    expect(alloc).toEqual(0);
+    expect(pool.getSpotMarketCap()).toEqual(LITE_OPEN_MC);
+
+    val jData = minter.getJettonData();
+    expect(jData.totalSupply).toEqual(TOTAL_SUPPLY);
+    expect(jData.mintable).toEqual(false);
+    expect(minter.isGraduated()).toEqual(false);
+
+    val poolWallet = getWallet(minter, pool.address);
+    val escrowWallet = getWallet(minter, escrow.address);
+    expect(poolWallet.getWalletData().jettonBalance).toEqual(100000000 * ONE_TOKEN);
+    expect(escrowWallet.getWalletData().jettonBalance).toEqual(900000000 * ONE_TOKEN);
+
+    val (_, escWalletAddr, escBurned) = escrow.getEscrowState();
+    expect(escWalletAddr!).toEqual(escrowWallet.address);
+    expect(escBurned).toEqual(false);
+
+    val (lockPool, _, lockedLp, _) = locker.getLockInfo();
+    expect(lockPool).toEqual(pool.address);
+    expect(lockedLp).toEqual(0);
+}
+
+get fun `test pre-graduation transfer lock and closed sell forfeit`() {
+    val env = setupEnv();
+    val creator = testing.treasury("creator");
+    val buyer1 = testing.treasury("buyer1");
+    val friend = testing.treasury("friend");
+
+    val (pool, minter, _, _) = createLiteLaunch(env, creator.address, 100 * ONE_TON);
+
+    // Buyer1 buys 50 TON
+    val buyAmt = 50 * ONE_TON;
+    val quotedTokens = pool.getQuoteBuy(buyAmt);
+    expect(quotedTokens).toBeGreater(0);
+    pool.sendBuyTokens(
+        buyer1.address,
+        10,
+        buyAmt,
+        quotedTokens,
+        testing.getNow() + 60,
+        { value: buyAmt + BUY_EXECUTION_GAS },
+    );
+
+    val b1Wallet = getWallet(minter, buyer1.address);
+    val b1Bal = b1Wallet.getWalletData().jettonBalance;
+    expect(b1Bal).toEqual(quotedTokens);
+    expect(b1Wallet.getLoyaltyData().loyaltyB).toEqual(quotedTokens);
+
+    // Attempt peer-to-peer transfer before graduation -> Minter rejects, bounces back, wallet stays intact
+    b1Wallet.sendAskToTransfer(
+        buyer1.address,
+        11,
+        1000 * ONE_TOKEN,
+        friend.address,
+        buyer1.address,
+        null,
+        0,
+        makeEmptyPayload(),
+        { value: grams("0.3") },
+    );
+    expect(b1Wallet.getWalletData().jettonBalance).toEqual(b1Bal);
+    expect(b1Wallet.getLoyaltyData().inFlightOp).toEqual(false);
+
+    // Sell half of Buyer1's tokens while PHASE_LOCKED -> 30% forfeited to rewardPot!
+    val sellAmount = b1Bal / 2;
+    val (qTonOut, qPen, qBreach) = pool.getQuoteSell(sellAmount);
+    expect(qBreach).toEqual(false);
+    expect(qPen).toEqual((sellAmount * SELL_FORFEIT_BPS) / BPS_DENOM);
+    expect(qTonOut).toBeGreater(0);
+
+    val tonBefore = testing.getAccountBalance(buyer1.address);
+    b1Wallet.sendAskToTransfer(
+        buyer1.address,
+        12,
+        sellAmount,
+        pool.address,
+        buyer1.address,
+        null,
+        grams("0.15"),
+        makeSellPayload(qTonOut, testing.getNow() + 60),
+        { value: SELL_EXECUTION_GAS + grams("0.15") },
+    );
+    val tonAfter = testing.getAccountBalance(buyer1.address);
+    expect(tonAfter).toBeGreater(tonBefore + qTonOut - grams("0.5"));
+
+    val b1After = b1Wallet.getWalletData().jettonBalance;
+    expect(b1After).toEqual(b1Bal - sellAmount);
+    expect(b1Wallet.getLoyaltyData().loyaltyB).toEqual(b1Bal - sellAmount);
+    expect(b1Wallet.getLoyaltyData().inFlightOp).toEqual(false);
+
+    val (_, _, _, _, _, _, potAfter, _, _) = pool.getPoolState();
+    expect(potAfter).toEqual(qPen);
+}
+
+get fun `test sell rejection reverts balance and loyalty cleanly`() {
+    val env = setupEnv();
+    val creator = testing.treasury("creator");
+    val buyer1 = testing.treasury("buyer1");
+
+    val (pool, minter, _, _) = createLiteLaunch(env, creator.address, 100 * ONE_TON);
+    pool.sendBuyTokens(buyer1.address, 20, 50 * ONE_TON, 1, testing.getNow() + 60, { value: 50 * ONE_TON + BUY_EXECUTION_GAS });
+
+    val b1Wallet = getWallet(minter, buyer1.address);
+    val balBefore = b1Wallet.getWalletData().jettonBalance;
+    val loyBefore = b1Wallet.getLoyaltyData();
+    val (_, _, _, tonResBefore, tokResBefore, _, potBefore, _, _) = pool.getPoolState();
+
+    // Impossible minTonOut triggers graceful revert from LaunchPool -> RevertSellFromPool + token return
+    b1Wallet.sendAskToTransfer(
+        buyer1.address,
+        21,
+        balBefore / 2,
+        pool.address,
+        buyer1.address,
+        null,
+        grams("0.15"),
+        makeSellPayload(100000 * ONE_TON, testing.getNow() + 60),
+        { value: SELL_EXECUTION_GAS + grams("0.2") },
+    );
+
+    expect(b1Wallet.getWalletData().jettonBalance).toEqual(balBefore);
+    val loyAfter = b1Wallet.getLoyaltyData();
+    expect(loyAfter.loyaltyB).toEqual(loyBefore.loyaltyB);
+    expect(loyAfter.loyaltyM).toEqual(loyBefore.loyaltyM);
+    expect(loyAfter.inFlightOp).toEqual(false);
+
+    val (_, _, _, tonResAfter, tokResAfter, _, potAfter, _, _) = pool.getPoolState();
+    expect(tonResAfter).toEqual(tonResBefore);
+    expect(tokResAfter).toEqual(tokResBefore);
+    expect(potAfter).toEqual(potBefore);
+}
+
+get fun `test loyalty reward accrual and claim`() {
+    val env = setupEnv();
+    val creator = testing.treasury("creator");
+    val holder = testing.treasury("holder");
+    val seller = testing.treasury("seller");
+    val buyer2 = testing.treasury("buyer2");
+
+    val (pool, minter, _, _) = createLiteLaunch(env, creator.address, 100 * ONE_TON);
+
+    // Holder buys 50 TON at t0
+    pool.sendBuyTokens(holder.address, 30, 50 * ONE_TON, 1, testing.getNow() + 60, { value: 50 * ONE_TON + BUY_EXECUTION_GAS });
+    // Seller buys 50 TON and immediately sells while locked -> creates rewardPot
+    pool.sendBuyTokens(seller.address, 31, 50 * ONE_TON, 1, testing.getNow() + 60, { value: 50 * ONE_TON + BUY_EXECUTION_GAS });
+
+    val sellerWallet = getWallet(minter, seller.address);
+    val sellerBal = sellerWallet.getWalletData().jettonBalance;
+    sellerWallet.sendAskToTransfer(
+        seller.address,
+        32,
+        sellerBal,
+        pool.address,
+        seller.address,
+        null,
+        grams("0.15"),
+        makeSellPayload(1, testing.getNow() + 60),
+        { value: SELL_EXECUTION_GAS + grams("0.15") },
+    );
+
+    val (_, _, _, _, _, _, potBefore, _, _) = pool.getPoolState();
+    expect(potBefore).toBeGreater(0);
+
+    // Advance time by 600s so holder ages
+    testing.setNow(testing.getNow() + 600);
+
+    // Buyer2 buys 50 TON -> distributes part of rewardPot into (accA1, accA2)
+    pool.sendBuyTokens(buyer2.address, 33, 50 * ONE_TON, 1, testing.getNow() + 60, { value: 50 * ONE_TON + BUY_EXECUTION_GAS });
+
+    val (_, _, _, _, _, _, potAfter, allocAfter, _) = pool.getPoolState();
+    val (_, _, _, _, distTotal) = pool.getLoyaltyGlobals();
+    expect(potAfter).toBeLess(potBefore);
+    expect(allocAfter).toBeGreater(0);
+    expect(distTotal).toEqual(allocAfter);
+
+    // Holder claims rewards
+    val holderWallet = getWallet(minter, holder.address);
+    val balBeforeClaim = holderWallet.getWalletData().jettonBalance;
+    holderWallet.sendWalletClaimRewards(holder.address, 34, { value: CLAIM_EXECUTION_GAS + grams("0.1") });
+
+    val balAfterClaim = holderWallet.getWalletData().jettonBalance;
+    expect(balAfterClaim).toBeGreater(balBeforeClaim);
+    expect(holderWallet.getLoyaltyData().inFlightOp).toEqual(false);
+    expect(holderWallet.getLoyaltyData().pendingReward).toEqual(0);
+    expect(holderWallet.getLoyaltyData().loyaltyB).toEqual(balAfterClaim);
+}
+
+get fun `test progressive selling floors and hold gates`() {
+    val env = setupEnv();
+    val creator = testing.treasury("creator");
+    val buyer = testing.treasury("buyer");
+
+    // Lite tier: openMc = 1000 TON, open0 = 5000 TON, close0 = floor1 = 9000 TON, open1 = 15000 TON, close1 = 9000 TON, holdSec = 600s
+    val (pool, minter, _, _) = createLiteLaunch(env, creator.address, 100 * ONE_TON);
+
+    // Buy 130 TON -> tonRes ~ 230 -> MC ~ 2.3^2 * 1000 ~ 5290 TON > 5000 TON (open0)
+    pool.sendBuyTokens(buyer.address, 40, 130 * ONE_TON, 1, testing.getNow() + 60, { value: 130 * ONE_TON + BUY_EXECUTION_GAS });
+    expect(pool.getSpotMarketCap()).toBeGreater(5000 * ONE_TON);
+    expect(pool.getSpotMarketCap()).toBeLess(9000 * ONE_TON);
+
+    val (p1, _, _, _, _, _, _, _, _) = pool.getPoolState();
+    expect(p1).toEqual(PHASE_LOCKED);
+
+    // Hold above open0 for LITE_HOLD_SEC (600s), then buy 1 TON -> PHASE_OPEN!
+    testing.setNow(testing.getNow() + LITE_HOLD_SEC);
+    pool.sendBuyTokens(buyer.address, 41, 1 * ONE_TON, 1, testing.getNow() + 60, { value: 1 * ONE_TON + BUY_EXECUTION_GAS });
+    val (p2, _, w2, _, _, _, _, _, _) = pool.getPoolState();
+    expect(p2).toEqual(PHASE_OPEN);
+    expect(w2).toEqual(0);
+
+    // Small sell while PHASE_OPEN -> 0% penalty!
+    val buyerWallet = getWallet(minter, buyer.address);
+    val smallSell = 100000 * ONE_TOKEN;
+    val (_, penOpen, breachOpen) = pool.getQuoteSell(smallSell);
+    expect(breachOpen).toEqual(false);
+    expect(penOpen).toEqual(0);
+    buyerWallet.sendAskToTransfer(
+        buyer.address,
+        42,
+        smallSell,
+        pool.address,
+        buyer.address,
+        null,
+        grams("0.15"),
+        makeSellPayload(1, testing.getNow() + 60),
+        { value: SELL_EXECUTION_GAS + grams("0.15") },
+    );
+    val (_, _, _, _, _, _, potOpen, _, _) = pool.getPoolState();
+    expect(potOpen).toEqual(0);
+
+    // Buy across close0 = 9000 TON MC (tonRes >= 300 TON -> MC >= 9000 TON) -> window 0 closes!
+    pool.sendBuyTokens(buyer.address, 43, 80 * ONE_TON, 1, testing.getNow() + 60, { value: 80 * ONE_TON + BUY_EXECUTION_GAS });
+    expect(pool.getSpotMarketCap()).toBeGreater(9000 * ONE_TON);
+    val (p3, _, w3, _, _, _, _, _, _) = pool.getPoolState();
+    expect(p3).toEqual(PHASE_CLOSED);
+    expect(w3).toEqual(1);
+
+    // Buy above open1 (15000 TON -> tonRes >= 388 TON), hold 600s, buy again -> window 1 opens!
+    pool.sendBuyTokens(buyer.address, 44, 100 * ONE_TON, 1, testing.getNow() + 60, { value: 100 * ONE_TON + BUY_EXECUTION_GAS });
+    expect(pool.getSpotMarketCap()).toBeGreater(15000 * ONE_TON);
+    testing.setNow(testing.getNow() + LITE_HOLD_SEC);
+    pool.sendBuyTokens(buyer.address, 45, 1 * ONE_TON, 1, testing.getNow() + 60, { value: 1 * ONE_TON + BUY_EXECUTION_GAS });
+    val (p4, _, w4, _, _, _, _, _, _) = pool.getPoolState();
+    expect(p4).toEqual(PHASE_OPEN);
+    expect(w4).toEqual(1);
+
+    // Large sell that pushes MC below floor1 (9000 TON) -> triggers breach (30% forfeit + closes window 1 -> windowIdx = 2)!
+    val balNow = buyerWallet.getWalletData().jettonBalance;
+    val (qOutBreach, qPenBreach, isBreach) = pool.getQuoteSell(balNow / 2);
+    expect(isBreach).toEqual(true);
+    expect(qPenBreach).toBeGreater(0);
+    expect(qOutBreach).toBeGreater(0);
+
+    buyerWallet.sendAskToTransfer(
+        buyer.address,
+        46,
+        balNow / 2,
+        pool.address,
+        buyer.address,
+        null,
+        grams("0.15"),
+        makeSellPayload(1, testing.getNow() + 60),
+        { value: SELL_EXECUTION_GAS + grams("0.15") },
+    );
+
+    val (p5, _, w5, _, _, _, pot5, _, _) = pool.getPoolState();
+    expect(p5).toEqual(PHASE_CLOSED);
+    expect(w5).toEqual(2);
+    expect(pot5).toEqual(qPenBreach);
+}
+
+get fun `test full graduation to dedust escrow burn lp lock and post-graduation unlock`() {
+    val env = setupEnv();
+    val creator = testing.treasury("creator");
+    val whale = testing.treasury("whale");
+    val friend = testing.treasury("friend");
+
+    val (pool, minter, escrow, locker) = createLiteLaunch(env, creator.address, 100 * ONE_TON);
+    val treasuryBefore = testing.getAccountBalance(env.treasuryAddr);
+
+    // Whale buys enough to cross LITE_GRAD_MC (50,000 TON -> sqrt(50)*100 ~ 707 TON total reserve -> buy 620 TON)
+    val buyAmt = 620 * ONE_TON;
+    pool.sendBuyTokens(whale.address, 50, buyAmt, 1, testing.getNow() + 60, { value: buyAmt + BUY_EXECUTION_GAS });
+
+    expect(minter.isGraduated()).toEqual(true);
+
+    val (phase, gradFee, lockedTon, gradTokens, tonSent, tokSent, burnSent, lpLocked) = pool.getGraduationState();
+    expect(phase).toEqual(PHASE_GRADUATED);
+    expect(gradFee).toEqual(((100 * ONE_TON + buyAmt) * GRAD_FEE_BPS) / BPS_DENOM);
+    expect(lockedTon).toEqual((100 * ONE_TON + buyAmt) - gradFee);
+    expect(gradTokens).toBeGreater(0);
+    expect(tonSent).toEqual(true);
+    expect(tokSent).toEqual(true);
+    expect(burnSent).toEqual(true);
+    expect(lpLocked).toEqual(true);
+
+    // Treasury received 5% graduation fee (minus tiny receiver compute fee on Treasury contract)
+    val treasuryAfter = testing.getAccountBalance(env.treasuryAddr);
+    expect(treasuryAfter).toBeGreater(treasuryBefore + gradFee - grams("0.01"));
+    expect(treasuryAfter).toBeLessOrEqual(treasuryBefore + gradFee);
+
+    // UnpairedEscrow burned 900M tokens to DEAD_ADDRESS
+    val (_, _, escBurned) = escrow.getEscrowState();
+    expect(escBurned).toEqual(true);
+    val escrowWallet = getWallet(minter, escrow.address);
+    val deadWallet = getWallet(minter, DEAD_ADDRESS);
+    expect(escrowWallet.getWalletData().jettonBalance).toEqual(0);
+    expect(deadWallet.getWalletData().jettonBalance).toEqual(900000000 * ONE_TOKEN);
+
+    // DeDustPoolMock received lockedTon + gradTokens and minted LP tokens to LpLocker
+    val dedustPoolAddr = env.dedustFactory.getVolatilePoolAddress(minter.address);
+    val dedustPool = DeDustPoolMock.fromAddress(dedustPoolAddr);
+    val (res0, res1) = dedustPool.getReserves();
+    expect(res0).toEqual(lockedTon);
+    expect(res1).toEqual(gradTokens);
+
+    val (_, lockedPool, lockedLpAmt, _) = locker.getLockInfo();
+    expect(lockedPool!).toEqual(dedustPoolAddr);
+    expect(lockedLpAmt).toBeGreater(0);
+
+    val lockerLpWalletAddr = dedustPool.getWalletAddress(locker.address);
+    val lockerLpWallet = DeDustLpWalletMock.fromAddress(lockerLpWalletAddr);
+    expect(lockerLpWallet.getWalletData().jettonBalance).toEqual(lockedLpAmt);
+
+    // LpLocker rejects any arbitrary / withdrawal message permanently
+    val lockAttack = locker.sendAny(whale.address, beginCell().storeUint(0x12345678, 32).endCell(), { value: grams("0.1") });
+    expect(lockAttack).toHaveFailedTx({ to: locker.address, exitCode: Errors.PermanentLockViolation });
+
+    // Post-graduation: Whale can freely transfer tokens to Friend and burn tokens
+    val whaleWallet = getWallet(minter, whale.address);
+    val whaleBefore = whaleWallet.getWalletData().jettonBalance;
+    val xferAmt = 10000 * ONE_TOKEN;
+    whaleWallet.sendAskToTransfer(
+        whale.address,
+        51,
+        xferAmt,
+        friend.address,
+        whale.address,
+        null,
+        0,
+        makeEmptyPayload(),
+        { value: grams("0.3") },
+    );
+
+    val friendWallet = getWallet(minter, friend.address);
+    expect(whaleWallet.getWalletData().jettonBalance).toEqual(whaleBefore - xferAmt);
+    expect(whaleWallet.getLoyaltyData().isGraduated).toEqual(true);
+    expect(friendWallet.getWalletData().jettonBalance).toEqual(xferAmt);
+
+    // Friend syncs graduated unlock status and burns 1000 tokens -> totalSupply drops
+    friendWallet.sendWalletUnlockSync(friend.address, 52, { value: grams("0.15") });
+    expect(friendWallet.getLoyaltyData().isGraduated).toEqual(true);
+
+    val burnAmt = 1000 * ONE_TOKEN;
+    friendWallet.sendAskToBurn(friend.address, 53, burnAmt, friend.address, null, { value: BURN_TX_GAS + grams("0.1") });
+    expect(friendWallet.getWalletData().jettonBalance).toEqual(xferAmt - burnAmt);
+    expect(minter.getJettonData().totalSupply).toEqual(TOTAL_SUPPLY - burnAmt);
+}
+
+get fun `test max and pro tiers plus factory config and claim refund guard`() {
+    val env = setupEnv();
+    val creator = testing.treasury("creator");
+    val newTreasury = testing.treasury("new_treasury");
+    val metadataMax = beginCell().storeUint(2, 32).endCell();
+    val metadataPro = beginCell().storeUint(3, 32).endCell();
+
+    // Update factory config as admin
+    env.factory.sendUpdateFactoryConfig(
+        env.admin.address,
+        60,
+        newTreasury.address,
+        env.dedustFactory.address,
+        env.dedustNativeVaultAddr,
+        { value: grams("0.2") },
+    );
+    val (_, treasAfter, _, _, _, _) = env.factory.getFactoryState();
+    expect(treasAfter).toEqual(newTreasury.address);
+
+    // Launch Max tier (seed = 500 TON -> openMc = 4000 TON -> 125M pool tokens)
+    val (_, _, _, _, _, nonceMax) = env.factory.getFactoryState();
+    val (poolMaxAddr, _, _, _) = env.factory.getLaunchAddresses(nonceMax, metadataMax);
+    env.factory.sendCreateLaunch(
+        creator.address,
+        61,
+        TIER_MAX,
+        MAX_SEED_MIN,
+        metadataMax,
+        { value: MAX_SEED_MIN + LAUNCH_DEPLOY_GAS + GRADUATION_GAS_RESERVE + grams("0.5") },
+    );
+    val poolMax = LaunchPool.fromAddress(poolMaxAddr);
+    val (pMax, tMax, _, tonMax, tokMax, _, _, _, _) = poolMax.getPoolState();
+    expect(pMax).toEqual(PHASE_LOCKED);
+    expect(tMax).toEqual(TIER_MAX);
+    expect(tonMax).toEqual(MAX_SEED_MIN);
+    expect(tokMax).toEqual(125000000 * ONE_TOKEN);
+    expect(poolMax.getSpotMarketCap()).toEqual(MAX_OPEN_MC);
+
+    // Launch Pro tier (seed = 2500 TON -> openMc = 20000 TON -> 125M pool tokens)
+    val (_, _, _, _, _, noncePro) = env.factory.getFactoryState();
+    val (poolProAddr, _, _, _) = env.factory.getLaunchAddresses(noncePro, metadataPro);
+    env.factory.sendCreateLaunch(
+        creator.address,
+        62,
+        TIER_PRO,
+        PRO_SEED_MIN,
+        metadataPro,
+        { value: PRO_SEED_MIN + LAUNCH_DEPLOY_GAS + GRADUATION_GAS_RESERVE + grams("0.5") },
+    );
+    val poolPro = LaunchPool.fromAddress(poolProAddr);
+    val (_, tPro, _, tonPro, tokPro, _, _, _, _) = poolPro.getPoolState();
+    expect(tPro).toEqual(TIER_PRO);
+    expect(tonPro).toEqual(PRO_SEED_MIN);
+    expect(tokPro).toEqual(125000000 * ONE_TOKEN);
+    expect(poolPro.getSpotMarketCap()).toEqual(PRO_OPEN_MC);
+
+    // ClaimTonRefund when no refund exists fails with NoRefundAvailable
+    val refundRes = poolMax.sendClaimTonRefund(creator.address, 63, { value: grams("0.1") });
+    expect(refundRes).toHaveFailedTx({ to: poolMax.address, exitCode: Errors.NoRefundAvailable });
+}
