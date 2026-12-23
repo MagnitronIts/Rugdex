@@ -7,14 +7,16 @@ import {
 } from "@tonconnect/ui-react";
 
 const POOL_ADDRESS = Address.parse(
-  "kQBLuYJVaZ_MUnab3bSSjoZHc47AYYCUrq4Yeulm-pUz-X5w",
+  "kQAvjr6WJCm6bUIrlqd5mXNpFIoi9hyu0dn0m-y_PEPBimgX",
 );
 const MINTER_ADDRESS = Address.parse(
-  "kQDQoAwiGiFaOUVbdC-MCi9apcYU5M1awSQSnG2caZii8EF1",
+  "kQDqEVtx4mXRKdrvYPmcnKVX1t1KdrN674aXQzn9y3JwnFoW",
 );
 const TESTNET_CHAIN = "-3";
 const BUY_GAS = toNano("0.25");
 const MAX_BUY = 1;
+const TOTAL_SUPPLY = 1_000_000_000n * 1_000_000_000n;
+const GRADUATION_THRESHOLD = toNano("20");
 const TON_API_ENDPOINT = "https://testnet.tonapi.io/v2/blockchain/accounts";
 
 type PoolState = {
@@ -103,6 +105,15 @@ function formatTonValue(amount: number): string {
   return amount.toLocaleString(undefined, { maximumFractionDigits: 4 });
 }
 
+function parseTonInput(value: string): bigint | null {
+  if (!/^(?:\d+|\d*\.\d+)$/.test(value)) return null;
+  try {
+    return toNano(value);
+  } catch {
+    return null;
+  }
+}
+
 function formatTokens(amount: bigint): string {
   return Number(fromNano(amount)).toLocaleString(undefined, {
     maximumFractionDigits: 2,
@@ -154,6 +165,7 @@ function App() {
   const [quote, setQuote] = useState<bigint | null>(null);
   const [loading, setLoading] = useState(false);
   const [quoting, setQuoting] = useState(false);
+  const [confirmGraduation, setConfirmGraduation] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -204,6 +216,7 @@ function App() {
     setError("");
     setMessage("");
     setQuote(null);
+    setConfirmGraduation(false);
     if (pool && pool.phase >= 3) {
       setError(
         pool.phase >= 4
@@ -236,6 +249,10 @@ function App() {
 
   const buy = async () => {
     if (!wallet || !onTestnet || !isTradable || quote === null) return;
+    if (willGraduate && !confirmGraduation) {
+      setConfirmGraduation(true);
+      return;
+    }
     setLoading(true);
     setError("");
     setMessage("");
@@ -264,6 +281,7 @@ function App() {
       });
       setMessage("Transaction sent. Pool balances will refresh after confirmation.");
       setQuote(null);
+      setConfirmGraduation(false);
       window.setTimeout(() => void refresh(), 5_000);
     } catch (cause) {
       setError(
@@ -278,6 +296,18 @@ function App() {
     ? Address.parse(wallet.account.address).toString()
     : "";
   const isTradable = pool !== null && pool.phase < 3;
+  const buyAmountCoins = parseTonInput(buyAmount);
+  const projectedMarketCap =
+    pool !== null &&
+    quote !== null &&
+    buyAmountCoins !== null &&
+    quote < pool.tokenReserve
+      ? ((pool.tonReserve + buyAmountCoins) * TOTAL_SUPPLY) /
+        (pool.tokenReserve - quote)
+      : null;
+  const willGraduate =
+    projectedMarketCap !== null &&
+    projectedMarketCap >= GRADUATION_THRESHOLD;
   const graduationProgress =
     pool !== null && pool.phase >= 3
       ? 100
@@ -378,6 +408,7 @@ function App() {
                 onChange={(event) => {
                   setBuyAmount(event.target.value);
                   setQuote(null);
+                  setConfirmGraduation(false);
                   setError("");
                 }}
                 aria-label="TON amount to buy with"
@@ -393,6 +424,7 @@ function App() {
                   onClick={() => {
                     setBuyAmount(amount);
                     setQuote(null);
+                    setConfirmGraduation(false);
                     setError("");
                   }}
                 >
@@ -408,7 +440,18 @@ function App() {
                   : "Get a quote to preview"}
               </span>
             </div>
-            <p className="trade-note">0.1–1 TON per buy · 1% slippage protection · 0.25 TON gas included</p>
+            {projectedMarketCap !== null && (
+              <div className={`quote-impact ${willGraduate ? "is-warning" : ""}`}>
+                <span>Estimated post-buy market cap</span>
+                <strong>{formatTon(projectedMarketCap)} TON</strong>
+              </div>
+            )}
+            {willGraduate && (
+              <p className="inline-alert" role="alert">
+                This buy is estimated to cross the 20 TON graduation threshold. The curve will stop accepting buys afterward.
+              </p>
+            )}
+            <p className="trade-note">20 TON graduation threshold · 1% slippage protection · 0.25 TON gas included</p>
             {!isTradable && pool && (
               <p className="inline-alert" role="status">
                 {pool.phase >= 4
@@ -437,7 +480,13 @@ function App() {
                 onClick={() => void buy()}
                 disabled={!wallet || !onTestnet || !isTradable || quote === null || loading}
               >
-                {loading ? "Check your wallet…" : "Buy test tokens"}
+                {loading
+                  ? "Check your wallet…"
+                  : willGraduate
+                    ? confirmGraduation
+                      ? "Confirm & graduate"
+                      : "Review graduation"
+                    : "Buy test tokens"}
                 {!loading && <span aria-hidden="true">↗</span>}
               </button>
             </div>

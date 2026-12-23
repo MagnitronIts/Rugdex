@@ -279,6 +279,21 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .quick-amounts button:hover, .quick-amounts button.selected { border-color: rgba(188,243,124,.32); color: var(--mint); background: rgba(188,243,124,.055); }
 .receive-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 25px; }
 .receive-row > span:last-child { color: #d7e1d9; font: 10px var(--mono); text-align: right; }
+.quote-impact {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  border: 1px solid rgba(188,243,124,.14);
+  border-radius: 7px;
+  padding: 10px 11px;
+  color: #9baa9f;
+  background: rgba(188,243,124,.035);
+  font-size: 9px;
+}
+.quote-impact strong { color: var(--mint); font: 10px var(--mono); }
+.quote-impact.is-warning { border-color: rgba(240,198,120,.35); background: rgba(213,164,77,.06); }
+.quote-impact.is-warning strong { color: #f0c678; }
 .trade-note { margin: 10px 0 0; color: #778780; font-size: 9px; line-height: 1.7; }
 .wallet-hint, .inline-alert, .inline-success { margin: 12px 0 0; font-size: 10px; line-height: 1.55; }
 .wallet-hint { color: #9ca9a2; }
