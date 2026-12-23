@@ -14,8 +14,12 @@ const MINTER_ADDRESS = Address.parse(
   "kQDqEVtx4mXRKdrvYPmcnKVX1t1KdrN674aXQzn9y3JwnFoW",
 );
 const FACTORY_ADDRESS = Address.parse(
+  "kQCcTi-95b-WmdlCkH_OAzabmt2mYx2Yr7YwoKP4Kf_iwsDZ",
+);
+const LEGACY_FACTORY_ADDRESS = Address.parse(
   "kQCMm8_wWpPGMrg0GYDLpQeyGh_wBaxL5aWW4IsTnxWOPzHM",
 );
+const TOKEN_FACTORY_ADDRESSES = [FACTORY_ADDRESS, LEGACY_FACTORY_ADDRESS];
 const TEST_TON_WITHDRAWAL_ADDRESS = "0QAMhoqQYSKuIKdEM__8D-aud3kidRC9Qx41Sriq8AKCIpWV";
 const TEST_TON_WITHDRAWAL_WALLET = Address.parse(TEST_TON_WITHDRAWAL_ADDRESS);
 const TESTNET_CHAIN = "-3";
@@ -775,7 +779,12 @@ function App() {
     let cancelled = false;
     const refreshLaunchedTokens = async () => {
       try {
-        const tokens = await readLaunchedTokens(FACTORY_ADDRESS);
+        const tokenLists = await Promise.all(
+          TOKEN_FACTORY_ADDRESSES.map((factoryAddress) =>
+            readLaunchedTokens(factoryAddress),
+          ),
+        );
+        const tokens = tokenLists.flat();
         if (cancelled) return;
         setLaunchedTokens(tokens);
         setTokenListError("");
