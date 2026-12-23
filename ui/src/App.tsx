@@ -1318,6 +1318,18 @@ function App() {
     : `Pool ${shortenedAddress(activePoolAddress.toString())}`;
   const buyAmountCoins = parseTonInput(buyAmount);
   const sellAmountCoins = parseTokenInput(sellAmount);
+  const grossSellTokensAfterFee =
+    sellAmountCoins === null ? null : (sellAmountCoins * 9_900n) / 10_000n;
+  const grossSellTonOut =
+    pool !== null &&
+    isTradable &&
+    sellAmountCoins !== null &&
+    sellAmountCoins >= toNano("1") &&
+    sellAmountCoins <= TOTAL_SUPPLY - pool.tokenReserve &&
+    grossSellTokensAfterFee !== null
+      ? (pool.tonReserve * grossSellTokensAfterFee) /
+        (pool.tokenReserve + grossSellTokensAfterFee)
+      : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -1674,11 +1686,11 @@ function App() {
                     </button>
                   ))}
                 </div>
-                <label className="mini-label amount-label" htmlFor="sell-estimate">NET TON OUT · AFTER FORFEIT</label>
+                <label className="mini-label amount-label" htmlFor="sell-estimate">GROSS TON OUT · BEFORE FORFEIT</label>
                 <div className="amount-box output-amount">
                   <output id="sell-estimate" aria-live="polite">
-                    {sellQuote
-                      ? formatTon(sellQuote.tonOut)
+                    {grossSellTonOut !== null
+                      ? `~ ${formatTon(grossSellTonOut)}`
                       : sellQuoteError
                         ? "Unavailable"
                         : sellAmountCoins !== null && sellAmountCoins >= toNano("1")
@@ -1705,7 +1717,7 @@ function App() {
                 </div>
                 {sellQuoteError && <p className="inline-alert" role="status">{sellQuoteError}</p>}
                 <p className="trade-note">
-                  TON estimate already reflects any forfeiture · 1% slippage protection · 0.4 TON gas included
+                  Gross estimate includes all entered tokens; actual TON is lower when forfeiture applies. · 1% slippage · 0.4 TON gas
                 </p>
                 {!wallet && <p className="wallet-hint">Connect a TON testnet wallet to sell.</p>}
                 {wallet && onTestnet && walletReadError && (
