@@ -190,6 +190,13 @@ function isTonApiMethodResult(value: unknown): value is TonApiMethodResult {
   );
 }
 
+function parseTonApiInteger(value: string): bigint {
+  if (/^-0x[0-9a-f]+$/i.test(value)) {
+    return -BigInt(value.slice(1));
+  }
+  return BigInt(value);
+}
+
 async function runGetMethod(
   account: Address,
   method: string,
@@ -198,13 +205,26 @@ async function runGetMethod(
   const query = new URLSearchParams();
   args.forEach((arg) => query.append("args", arg));
   const queryString = args.length > 0 ? `?${query.toString()}` : "";
-  const response = await fetch(
-    `${TON_API_ENDPOINT}/${account.toString()}/methods/${encodeURIComponent(method)}${queryString}`,
-  );
+  const url = `${TON_API_ENDPOINT}/${account.toString()}/methods/${encodeURIComponent(method)}${queryString}`;
+  let response: Response;
+  for (let attempt = 0; ; attempt += 1) {
+    response = await fetch(url);
+    if (response.status !== 429 || attempt >= 2) break;
+
+    const retryAfter = response.headers.get("Retry-After");
+    const retryAfterSeconds = retryAfter === null ? Number.NaN : Number(retryAfter);
+    const retryAfterDate = retryAfter === null ? Number.NaN : Date.parse(retryAfter);
+    const delay = Number.isFinite(retryAfterSeconds)
+      ? Math.max(0, retryAfterSeconds * 1000)
+      : Number.isFinite(retryAfterDate)
+        ? Math.max(0, retryAfterDate - Date.now())
+        : 1000 * (attempt + 1);
+    await new Promise<void>((resolve) => window.setTimeout(resolve, Math.min(delay, 10_000)));
+  }
   if (!response.ok) {
     const message =
       response.status === 429
-        ? "TON testnet RPC is busy. Wait a few seconds and try again."
+        ? "TON testnet RPC is still busy after automatic retries. Try again shortly."
         : `TON testnet RPC request failed (${response.status}).`;
     throw new Error(message);
   }
@@ -217,7 +237,7 @@ async function runGetMethod(
   }
   return result.stack.map((item) => {
     if (item.type === "num" && typeof item.num === "string") {
-      return BigInt(item.num);
+      return parseTonApiInteger(item.num);
     }
     if (item.type === "cell" && typeof item.cell === "string") {
       return Cell.fromBoc(Buffer.from(item.cell, "hex"))[0];
@@ -427,7 +447,7 @@ async function readPoolState(
 
 async function readBuyQuote(poolAddress: Address, amount: bigint): Promise<bigint> {
   const result = await runGetMethod(poolAddress, "get_quote_buy", [
-    `0x${amount.toString(16)}`,
+    amount.toString(),
   ]);
   if (result.length < 1) {
     throw new Error("The pool returned an empty buy quote.");
@@ -441,7 +461,7 @@ async function readSellQuote(poolAddress: Address, amount: bigint): Promise<{
   breach: boolean;
 }> {
   const result = await runGetMethod(poolAddress, "get_quote_sell", [
-    `0x${amount.toString(16)}`,
+    amount.toString(),
   ]);
   if (result.length < 3) {
     throw new Error("The pool returned an incomplete sell quote.");
