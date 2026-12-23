@@ -174,11 +174,15 @@ function App() {
     try {
       const current = await readPoolState();
       setPool(current.state);
-      setMarketCap(current.marketCap);
-      setChartHistory((points) => [
-        ...points,
-        { timestamp: Date.now(), marketCap: current.marketCap },
-      ].slice(-60));
+      if (current.marketCap > 0n) {
+        setMarketCap(current.marketCap);
+        setChartHistory((points) =>
+          [
+            ...points,
+            { timestamp: Date.now(), marketCap: current.marketCap },
+          ].slice(-60),
+        );
+      }
     } catch (cause) {
       setError(
         cause instanceof Error
@@ -200,6 +204,14 @@ function App() {
     setError("");
     setMessage("");
     setQuote(null);
+    if (pool && pool.phase >= 3) {
+      setError(
+        pool.phase >= 4
+          ? "This pool has graduated; the contract blocks further buys."
+          : "This pool is graduating; the contract has stopped buys.",
+      );
+      return;
+    }
     setQuoting(true);
     try {
       const amount = toNano(buyAmount);
@@ -208,7 +220,9 @@ function App() {
       }
       const result = await readBuyQuote(amount);
       if (result === 0n) {
-        throw new Error("This pool is not accepting buys right now.");
+        throw new Error(
+          "The contract returned no buy quote. The pool may have just graduated; refresh its state.",
+        );
       }
       setQuote(result);
     } catch (cause) {
@@ -221,7 +235,7 @@ function App() {
   };
 
   const buy = async () => {
-    if (!wallet || !onTestnet || quote === null) return;
+    if (!wallet || !onTestnet || !isTradable || quote === null) return;
     setLoading(true);
     setError("");
     setMessage("");
@@ -263,8 +277,11 @@ function App() {
   const walletAddress = wallet?.account.address
     ? Address.parse(wallet.account.address).toString()
     : "";
+  const isTradable = pool !== null && pool.phase < 3;
   const graduationProgress =
-    marketCap > 0n
+    pool !== null && pool.phase >= 3
+      ? 100
+      : marketCap > 0n
       ? Math.min(Number((marketCap * 10_000n) / toNano("20")) / 100, 100)
       : 0;
   const chartValues = chartHistory.map(({ marketCap: value }) =>
@@ -357,6 +374,7 @@ function App() {
                 step="0.1"
                 inputMode="decimal"
                 value={buyAmount}
+                disabled={!isTradable}
                 onChange={(event) => {
                   setBuyAmount(event.target.value);
                   setQuote(null);
@@ -371,6 +389,7 @@ function App() {
                 <button
                   key={amount}
                   className={buyAmount === amount ? "selected" : ""}
+                  disabled={!isTradable}
                   onClick={() => {
                     setBuyAmount(amount);
                     setQuote(null);
@@ -390,20 +409,33 @@ function App() {
               </span>
             </div>
             <p className="trade-note">0.1–1 TON per buy · 1% slippage protection · 0.25 TON gas included</p>
-            {!wallet && <p className="wallet-hint">Connect a testnet wallet to submit a buy.</p>}
+            {!isTradable && pool && (
+              <p className="inline-alert" role="status">
+                {pool.phase >= 4
+                  ? "This pool has graduated; the contract blocks further buys."
+                  : "This pool is graduating; the contract has stopped buys."}
+              </p>
+            )}
+            {isTradable && !wallet && (
+              <p className="wallet-hint">Connect a testnet wallet to submit a buy.</p>
+            )}
             {wallet && !onTestnet && (
               <p className="inline-alert">Switch your wallet network to TON testnet before trading.</p>
             )}
             {error && <p className="inline-alert" role="alert">{error}</p>}
             {message && <p className="inline-success" role="status">{message}</p>}
             <div className="trade-actions">
-              <button className="button-secondary" onClick={() => void getQuote()} disabled={quoting}>
+              <button
+                className="button-secondary"
+                onClick={() => void getQuote()}
+                disabled={quoting || !isTradable}
+              >
                 {quoting ? "Quoting…" : "Get quote"}
               </button>
               <button
                 className="button-primary buy-button"
                 onClick={() => void buy()}
-                disabled={!wallet || !onTestnet || quote === null || loading}
+                disabled={!wallet || !onTestnet || !isTradable || quote === null || loading}
               >
                 {loading ? "Check your wallet…" : "Buy test tokens"}
                 {!loading && <span aria-hidden="true">↗</span>}
@@ -451,7 +483,13 @@ function App() {
               <div className="chart-card-heading">
                 <div>
                   <span className="mini-label">SPOT MARKET CAP</span>
-                  <strong>{pool ? `${formatTon(marketCap)} TON` : "Waiting for contract…"}</strong>
+                  <strong>
+                    {pool && marketCap > 0n
+                      ? `${formatTon(marketCap)} TON`
+                      : pool && pool.phase >= 3
+                        ? phases[pool.phase]
+                        : "Waiting for contract…"}
+                  </strong>
                 </div>
                 <div className="chart-controls">
                   <span className="chart-live"><i /> Updating every 20 sec</span>
@@ -492,7 +530,9 @@ function App() {
                   )}
                   {chartCoordinates.length === 0 && (
                     <text x="360" y="115" textAnchor="middle" className="chart-empty">
-                      Waiting for first on-chain sample
+                      {pool && pool.phase >= 3
+                        ? "Graduated pool has no active market-cap data"
+                        : "Waiting for first on-chain sample"}
                     </text>
                   )}
                 </svg>
