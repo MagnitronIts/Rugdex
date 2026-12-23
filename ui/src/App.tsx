@@ -1674,7 +1674,7 @@ function App() {
                     </button>
                   ))}
                 </div>
-                <label className="mini-label amount-label" htmlFor="sell-estimate">YOU RECEIVE · ESTIMATE</label>
+                <label className="mini-label amount-label" htmlFor="sell-estimate">NET TON OUT · AFTER FORFEIT</label>
                 <div className="amount-box output-amount">
                   <output id="sell-estimate" aria-live="polite">
                     {sellQuote
@@ -1689,8 +1689,8 @@ function App() {
                 </div>
                 <div className={`quote-impact${sellQuote && sellQuote.forfeited > 0n ? " is-warning" : ""}`}>
                   <span>
-                    {sellQuote?.breach
-                      ? "Estimated forfeit · sell crosses floor"
+                    {sellQuote && sellQuote.forfeited > 0n
+                      ? `Token forfeiture · ${sellQuote.breach ? "floor breach" : "pool not open"} (30%)`
                       : "Estimated tokens forfeited"}
                   </span>
                   <strong>
@@ -1705,7 +1705,7 @@ function App() {
                 </div>
                 {sellQuoteError && <p className="inline-alert" role="status">{sellQuoteError}</p>}
                 <p className="trade-note">
-                  1% slippage protection · 30% token forfeiture if closed or the sell breaches the active floor · 0.4 TON gas included
+                  TON estimate already reflects any forfeiture · 1% slippage protection · 0.4 TON gas included
                 </p>
                 {!wallet && <p className="wallet-hint">Connect a TON testnet wallet to sell.</p>}
                 {wallet && onTestnet && walletReadError && (
