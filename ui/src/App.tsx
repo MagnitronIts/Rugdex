@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Address, beginCell, fromNano, toNano } from "@ton/core";
-import { TonClient } from "@ton/ton";
 import {
   TonConnectButton,
   useTonConnectUI,
@@ -16,14 +15,7 @@ const MINTER_ADDRESS = Address.parse(
 const TESTNET_CHAIN = "-3";
 const BUY_GAS = toNano("0.25");
 const MAX_BUY = 1;
-const endpoint = "https://testnet.toncenter.com/api/v2/jsonRPC";
-
-const client = new TonClient({
-  endpoint,
-  ...(import.meta.env.VITE_TONCENTER_API_KEY
-    ? { apiKey: import.meta.env.VITE_TONCENTER_API_KEY }
-    : {}),
-});
+const TON_API_ENDPOINT = "https://testnet.tonapi.io/v2/blockchain/accounts";
 
 type PoolState = {
   phase: number;
@@ -34,12 +26,81 @@ type PoolState = {
   launchTime: number;
 };
 
+type ChartPoint = {
+  timestamp: number;
+  marketCap: bigint;
+};
+
 const phases = ["Locked", "Open", "Closed", "Graduating", "Graduated"];
+
+type TonApiMethodResult = {
+  success: boolean;
+  exit_code: number;
+  stack: { type: string; num?: string }[];
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isTonApiMethodResult(value: unknown): value is TonApiMethodResult {
+  if (!isRecord(value)) return false;
+  const result = value;
+  return (
+    typeof result.success === "boolean" &&
+    typeof result.exit_code === "number" &&
+    Array.isArray(result.stack) &&
+    result.stack.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.type === "string" &&
+        (item.num === undefined || typeof item.num === "string"),
+    )
+  );
+}
+
+async function runGetMethod(method: string, args: bigint[] = []): Promise<bigint[]> {
+  const query = new URLSearchParams();
+  if (args.length > 0) {
+    query.set(
+      "args",
+      args.map((value) => `0x${value.toString(16)}`).join(","),
+    );
+  }
+  const queryString = args.length > 0 ? `?${query.toString()}` : "";
+  const response = await fetch(
+    `${TON_API_ENDPOINT}/${POOL_ADDRESS.toString()}/methods/${encodeURIComponent(method)}${queryString}`,
+  );
+  if (!response.ok) {
+    const message =
+      response.status === 429
+        ? "TON testnet RPC is busy. Wait a few seconds and try again."
+        : `TON testnet RPC request failed (${response.status}).`;
+    throw new Error(message);
+  }
+  const result: unknown = await response.json();
+  if (!isTonApiMethodResult(result)) {
+    throw new Error("TON testnet RPC returned an invalid contract response.");
+  }
+  if (!result.success) {
+    throw new Error(`Contract read failed with exit code ${result.exit_code}.`);
+  }
+  return result.stack.map((item) => {
+    if (item.type !== "num" || typeof item.num !== "string") {
+      throw new Error("Contract returned an unsupported stack value.");
+    }
+    return BigInt(item.num);
+  });
+}
 
 function formatTon(amount: bigint): string {
   return Number(fromNano(amount)).toLocaleString(undefined, {
     maximumFractionDigits: 4,
   });
+}
+
+function formatTonValue(amount: number): string {
+  return amount.toLocaleString(undefined, { maximumFractionDigits: 4 });
 }
 
 function formatTokens(amount: bigint): string {
@@ -57,31 +118,30 @@ async function readPoolState(): Promise<{
   marketCap: bigint;
 }> {
   const [stateResult, marketCapResult] = await Promise.all([
-    client.runMethod(POOL_ADDRESS, "get_pool_state"),
-    client.runMethod(POOL_ADDRESS, "get_spot_market_cap"),
+    runGetMethod("get_pool_state"),
+    runGetMethod("get_spot_market_cap"),
   ]);
-  const stack = stateResult.stack;
+  if (stateResult.length < 9 || marketCapResult.length < 1) {
+    throw new Error("The pool returned incomplete state.");
+  }
   const state: PoolState = {
-    phase: stack.readNumber(),
-    tier: stack.readNumber(),
-    window: stack.readNumber(),
-    tonReserve: stack.readBigNumber(),
-    tokenReserve: stack.readBigNumber(),
-    launchTime: 0,
+    phase: Number(stateResult[0]),
+    tier: Number(stateResult[1]),
+    window: Number(stateResult[2]),
+    tonReserve: stateResult[3],
+    tokenReserve: stateResult[4],
+    launchTime: Number(stateResult[8]),
   };
-  stack.readBigNumber();
-  stack.readBigNumber();
-  stack.readBigNumber();
-  state.launchTime = stack.readNumber();
 
-  return { state, marketCap: marketCapResult.stack.readBigNumber() };
+  return { state, marketCap: marketCapResult[0] };
 }
 
 async function readBuyQuote(amount: bigint): Promise<bigint> {
-  const result = await client.runMethod(POOL_ADDRESS, "get_quote_buy", [
-    { type: "int", value: amount },
-  ]);
-  return result.stack.readBigNumber();
+  const result = await runGetMethod("get_quote_buy", [amount]);
+  if (result.length < 1) {
+    throw new Error("The pool returned an empty buy quote.");
+  }
+  return result[0];
 }
 
 function App() {
@@ -89,6 +149,7 @@ function App() {
   const [tonConnectUI] = useTonConnectUI();
   const [pool, setPool] = useState<PoolState | null>(null);
   const [marketCap, setMarketCap] = useState<bigint>(0n);
+  const [chartHistory, setChartHistory] = useState<ChartPoint[]>([]);
   const [buyAmount, setBuyAmount] = useState("0.1");
   const [quote, setQuote] = useState<bigint | null>(null);
   const [loading, setLoading] = useState(false);
@@ -114,6 +175,10 @@ function App() {
       const current = await readPoolState();
       setPool(current.state);
       setMarketCap(current.marketCap);
+      setChartHistory((points) => [
+        ...points,
+        { timestamp: Date.now(), marketCap: current.marketCap },
+      ].slice(-60));
     } catch (cause) {
       setError(
         cause instanceof Error
@@ -202,6 +267,33 @@ function App() {
     marketCap > 0n
       ? Math.min(Number((marketCap * 10_000n) / toNano("20")) / 100, 100)
       : 0;
+  const chartValues = chartHistory.map(({ marketCap: value }) =>
+    Number(fromNano(value)),
+  );
+  const chartMin = Math.min(...chartValues);
+  const chartMax = Math.max(...chartValues);
+  const chartPadding = Math.max((chartMax - chartMin) * 0.2, chartMax * 0.08, 0.1);
+  const chartFloor = Math.max(0, chartMin - chartPadding);
+  const chartCeiling = chartMax + chartPadding;
+  const chartCoordinates = chartValues.map((value, index) => {
+    const x = chartValues.length === 1 ? 720 : (index / (chartValues.length - 1)) * 720;
+    const y = 206 - ((value - chartFloor) / (chartCeiling - chartFloor)) * 166;
+    return { x, y };
+  });
+  const chartLine = chartCoordinates.length > 1
+    ? chartCoordinates
+        .map(({ x, y }, index) => `${index === 0 ? "M" : "L"} ${x} ${y}`)
+        .join(" ")
+    : "";
+  const chartArea = chartCoordinates.length > 1
+    ? `${chartLine} L 720 220 L 0 220 Z`
+    : "";
+  const chartStartTime = chartHistory[0]?.timestamp
+    ? new Date(chartHistory[0].timestamp).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "Waiting for data";
 
   return (
     <div className="site-shell">
@@ -214,7 +306,7 @@ function App() {
           </span>
         </a>
         <nav className="main-nav" aria-label="Main navigation">
-          <a href="#launch">Explore</a>
+          <a href="#chart">Explore</a>
           <a href="#trade">Trade</a>
           <a href="#about">About</a>
         </nav>
@@ -234,11 +326,11 @@ function App() {
               curves. Start with the live Rugdex test pool.
             </p>
             <div className="hero-actions">
-              <a className="button-primary" href="#launch">
-                Explore the launch <span aria-hidden="true">↘</span>
+              <a className="button-primary" href="#trade">
+                Buy test tokens <span aria-hidden="true">↘</span>
               </a>
-              <a className="text-link" href={tonViewerUrl} target="_blank" rel="noreferrer">
-                View on Tonviewer <span aria-hidden="true">↗</span>
+              <a className="text-link" href="#chart">
+                View live chart <span aria-hidden="true">↓</span>
               </a>
             </div>
             <div className="hero-assurance">
@@ -247,55 +339,77 @@ function App() {
             </div>
           </div>
 
-          <aside className="feature-card" aria-label="Live test pool summary">
-            <div className="feature-card-glow" />
-            <div className="feature-topline">
-              <span className="live-label"><i /> LIVE ON-CHAIN</span>
-              <button
-                className="refresh-button"
-                onClick={() => void refresh()}
-                disabled={refreshing}
-                aria-label="Refresh pool data"
-                title="Refresh pool data"
-              >
-                {refreshing ? "…" : "↻"}
-              </button>
-            </div>
-            <div className="token-emblem" aria-hidden="true">
-              <span>R</span>
-              <i className="emblem-orbit orbit-one" />
-              <i className="emblem-orbit orbit-two" />
-            </div>
-            <div className="feature-title-row">
+          <article className="trade-card hero-trade-card" id="trade">
+            <div className="trade-heading">
               <div>
-                <span className="mini-label">RUGDEX · GENESIS POOL</span>
-                <h2>First launch</h2>
+                <span className="mini-label">LIVE TESTNET POOL</span>
+                <h2>Swap TON</h2>
               </div>
-              <span className={`status-badge ${pool?.phase === 1 ? "is-open" : ""}`}>
-                {pool ? phases[pool.phase] ?? "Unknown" : "Reading"}
+              <div className="trade-token-mark">R</div>
+            </div>
+            <label className="mini-label amount-label" htmlFor="buy-amount">YOU PAY</label>
+            <div className="amount-box">
+              <input
+                id="buy-amount"
+                type="number"
+                min="0.1"
+                max={MAX_BUY}
+                step="0.1"
+                inputMode="decimal"
+                value={buyAmount}
+                onChange={(event) => {
+                  setBuyAmount(event.target.value);
+                  setQuote(null);
+                  setError("");
+                }}
+                aria-label="TON amount to buy with"
+              />
+              <span className="amount-currency"><b className="ton-symbol">T</b> TON</span>
+            </div>
+            <div className="quick-amounts" aria-label="Quick buy amounts">
+              {["0.1", "0.25", "0.5", "1"].map((amount) => (
+                <button
+                  key={amount}
+                  className={buyAmount === amount ? "selected" : ""}
+                  onClick={() => {
+                    setBuyAmount(amount);
+                    setQuote(null);
+                    setError("");
+                  }}
+                >
+                  {amount}
+                </button>
+              ))}
+            </div>
+            <div className="receive-row">
+              <span className="mini-label">YOU RECEIVE</span>
+              <span>
+                {quote !== null
+                  ? `≥ ${formatTokens((quote * 9_900n) / 10_000n)}`
+                  : "Get a quote to preview"}
               </span>
             </div>
-            <div className="feature-market">
-              <div>
-                <span className="mini-label">SPOT MARKET CAP</span>
-                <strong>
-                  {pool ? <>{formatTon(marketCap)} <small>TON</small></> : "—"}
-                </strong>
-              </div>
-              <a href={tonViewerUrl} target="_blank" rel="noreferrer" aria-label="Open pool in Tonviewer">↗</a>
+            <p className="trade-note">0.1–1 TON per buy · 1% slippage protection · 0.25 TON gas included</p>
+            {!wallet && <p className="wallet-hint">Connect a testnet wallet to submit a buy.</p>}
+            {wallet && !onTestnet && (
+              <p className="inline-alert">Switch your wallet network to TON testnet before trading.</p>
+            )}
+            {error && <p className="inline-alert" role="alert">{error}</p>}
+            {message && <p className="inline-success" role="status">{message}</p>}
+            <div className="trade-actions">
+              <button className="button-secondary" onClick={() => void getQuote()} disabled={quoting}>
+                {quoting ? "Quoting…" : "Get quote"}
+              </button>
+              <button
+                className="button-primary buy-button"
+                onClick={() => void buy()}
+                disabled={!wallet || !onTestnet || quote === null || loading}
+              >
+                {loading ? "Check your wallet…" : "Buy test tokens"}
+                {!loading && <span aria-hidden="true">↗</span>}
+              </button>
             </div>
-            <div className="progress-heading">
-              <span>Graduation progress</span>
-              <span>{graduationProgress.toFixed(2)}%</span>
-            </div>
-            <div className="progress-track">
-              <span style={{ width: `${graduationProgress}%` }} />
-            </div>
-            <div className="progress-foot">
-              <span>{pool ? `${formatTon(pool.tonReserve)} TON in pool` : "Loading pool…"}</span>
-              <span>20 TON threshold</span>
-            </div>
-          </aside>
+          </article>
         </section>
 
         <section className="metrics-strip" aria-label="Live pool metrics">
@@ -323,85 +437,73 @@ function App() {
           </div>
         </section>
 
-        <section className="market-section" id="launch">
+        <section className="market-section" id="chart">
           <div className="section-heading">
             <div>
-              <span className="eyebrow">THE TEST LAUNCH</span>
-              <h2>Trade the curve.</h2>
+              <span className="eyebrow">LIVE ON-CHAIN CHART</span>
+              <h2>Market cap over time.</h2>
             </div>
-            <p>Quotes and pool stats are read directly from the deployed testnet contracts.</p>
+            <p>Snapshots are read directly from the pool contract while this page is open. No generated chart data.</p>
           </div>
 
           <div className="market-grid">
-            <article className="trade-card" id="trade">
-              <div className="trade-heading">
+            <article className="chart-card" aria-label="Live market cap chart">
+              <div className="chart-card-heading">
                 <div>
-                  <span className="mini-label">BUY FROM THE POOL</span>
-                  <h3>Swap TON</h3>
+                  <span className="mini-label">SPOT MARKET CAP</span>
+                  <strong>{pool ? `${formatTon(marketCap)} TON` : "Waiting for contract…"}</strong>
                 </div>
-                <div className="trade-token-mark">R</div>
-              </div>
-              <label className="mini-label amount-label" htmlFor="buy-amount">YOU PAY</label>
-              <div className="amount-box">
-                <input
-                  id="buy-amount"
-                  type="number"
-                  min="0.1"
-                  max={MAX_BUY}
-                  step="0.1"
-                  inputMode="decimal"
-                  value={buyAmount}
-                  onChange={(event) => {
-                    setBuyAmount(event.target.value);
-                    setQuote(null);
-                    setError("");
-                  }}
-                  aria-label="TON amount to buy with"
-                />
-                <span className="amount-currency"><b className="ton-symbol">T</b> TON</span>
-              </div>
-              <div className="quick-amounts" aria-label="Quick buy amounts">
-                {["0.1", "0.25", "0.5", "1"].map((amount) => (
+                <div className="chart-controls">
+                  <span className="chart-live"><i /> Updating every 20 sec</span>
                   <button
-                    key={amount}
-                    className={buyAmount === amount ? "selected" : ""}
-                    onClick={() => {
-                      setBuyAmount(amount);
-                      setQuote(null);
-                      setError("");
-                    }}
+                    className="refresh-button"
+                    onClick={() => void refresh()}
+                    disabled={refreshing}
+                    aria-label="Refresh chart data"
                   >
-                    {amount}
+                    {refreshing ? "…" : "↻"}
                   </button>
-                ))}
+                </div>
               </div>
-              <div className="receive-row">
-                <span className="mini-label">YOU RECEIVE</span>
-                <span>
-                  {quote !== null
-                    ? `≥ ${formatTokens((quote * 9_900n) / 10_000n)}`
-                    : "Get a quote to preview"}
-                </span>
+              <div className="chart-plot">
+                <div className="chart-y-labels">
+                  <span>{chartHistory.length ? `${formatTonValue(chartCeiling)} TON` : "—"}</span>
+                  <span>{chartHistory.length ? `${formatTonValue(chartFloor)} TON` : "—"}</span>
+                </div>
+                <svg viewBox="0 0 720 230" preserveAspectRatio="none" role="img" aria-label="Market cap snapshots since opening this page">
+                  <defs>
+                    <linearGradient id="chart-fill" x1="0" x2="0" y1="0" y2="1">
+                      <stop offset="0%" stopColor="#bcf37c" stopOpacity=".24" />
+                      <stop offset="100%" stopColor="#bcf37c" stopOpacity="0" />
+                    </linearGradient>
+                  </defs>
+                  {[40, 90, 140, 190].map((y) => (
+                    <line key={y} x1="0" x2="720" y1={y} y2={y} className="chart-gridline" />
+                  ))}
+                  {chartArea && <path d={chartArea} fill="url(#chart-fill)" />}
+                  {chartLine && <path d={chartLine} className="chart-line" />}
+                  {chartCoordinates.length > 0 && (
+                    <circle
+                      cx={chartCoordinates[chartCoordinates.length - 1].x}
+                      cy={chartCoordinates[chartCoordinates.length - 1].y}
+                      r="4"
+                      className="chart-point"
+                    />
+                  )}
+                  {chartCoordinates.length === 0 && (
+                    <text x="360" y="115" textAnchor="middle" className="chart-empty">
+                      Waiting for first on-chain sample
+                    </text>
+                  )}
+                </svg>
               </div>
-              <p className="trade-note">0.1–1 TON per buy · 1% slippage protection · 0.25 TON gas included</p>
-              {!wallet && <p className="wallet-hint">Connect a testnet wallet to submit a buy.</p>}
-              {wallet && !onTestnet && (
-                <p className="inline-alert">Switch your wallet network to TON testnet before trading.</p>
-              )}
-              {error && <p className="inline-alert" role="alert">{error}</p>}
-              {message && <p className="inline-success" role="status">{message}</p>}
-              <div className="trade-actions">
-                <button className="button-secondary" onClick={() => void getQuote()} disabled={quoting}>
-                  {quoting ? "Quoting…" : "Get quote"}
-                </button>
-                <button
-                  className="button-primary buy-button"
-                  onClick={() => void buy()}
-                  disabled={!wallet || !onTestnet || quote === null || loading}
-                >
-                  {loading ? "Check your wallet…" : "Buy test tokens"}
-                  {!loading && <span aria-hidden="true">↗</span>}
-                </button>
+              <div className="chart-x-labels">
+                <span>{chartStartTime}</span>
+                <span>Now</span>
+              </div>
+              <div className="chart-footnote">
+                <span>Session chart · sampled from <code>get_spot_market_cap</code></span>
+                <span>{chartHistory.length} snapshots</span>
               </div>
             </article>
 
@@ -432,6 +534,10 @@ function App() {
                 <div>
                   <dt>Graduation target</dt>
                   <dd>20 TON market cap</dd>
+                </div>
+                <div>
+                  <dt>Progress to target</dt>
+                  <dd>{graduationProgress.toFixed(2)}%</dd>
                 </div>
               </dl>
               <div className="testnet-callout">
