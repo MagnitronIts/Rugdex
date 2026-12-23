@@ -28,10 +28,10 @@ body::before {
     linear-gradient(180deg, #0b1113 0%, #080c0f 52%, #0a1012 100%);
   content: "";
 }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button, a { -webkit-tap-highlight-color: transparent; }
 a { color: inherit; text-decoration: none; }
-button:focus-visible, a:focus-visible, input:focus-visible {
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
   outline: 2px solid var(--mint);
   outline-offset: 3px;
 }
@@ -307,6 +307,7 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .inline-alert { color: #ffb79b; }
 .inline-success { color: var(--mint); }
 .trade-actions { display: grid; grid-template-columns: .8fr 1.2fr; gap: 9px; margin-top: 21px; }
+.trade-actions.single { grid-template-columns: 1fr; }
 .button-secondary { border-color: var(--line); color: #d5dfd8; background: rgba(255,255,255,.025); }
 .button-secondary:hover:not(:disabled) { border-color: rgba(188,243,124,.33); color: var(--mint); }
 .button-secondary:disabled { opacity: .55; cursor: wait; }
@@ -353,6 +354,8 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 }
 .text-input { width: 100%; margin-top: 8px; }
 .text-input::placeholder { color: #718078; }
+.token-select { color: #dce6de; cursor: pointer; }
+.token-select option { color: #10171b; }
 .burn-input { width: 100px; }
 .compact-amount { min-height: 48px; }
 .compact-amount input { font-size: 17px; }

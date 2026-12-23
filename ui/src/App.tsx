@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Buffer } from "buffer";
 import { Address, beginCell, Cell, fromNano, toNano } from "@ton/core";
 import {
@@ -102,6 +102,12 @@ type LaunchAddresses = {
   minterAddress: Address;
   escrowAddress: Address;
   lockerAddress: Address;
+};
+
+type LaunchedToken = {
+  nonce: bigint;
+  poolAddress: Address;
+  minterAddress: Address;
 };
 
 type ActiveLaunch = LaunchAddresses & {
@@ -303,6 +309,47 @@ async function readLaunchAddresses(
     escrowAddress: stackAddress(result, 2),
     lockerAddress: stackAddress(result, 3),
   };
+}
+
+async function readLaunchedTokens(factoryAddress: Address): Promise<LaunchedToken[]> {
+  const factory = await readFactoryState(factoryAddress);
+  if (factory.launchCount > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("Factory launch count is too large to list safely.");
+  }
+
+  const emptyMetadata = beginCell().endCell();
+  const tokens: LaunchedToken[] = [];
+  const launchCount = Number(factory.launchCount);
+  for (let start = 0; start < launchCount; start += 4) {
+    const batch = await Promise.all(
+      Array.from(
+        { length: Math.min(4, launchCount - start) },
+        async (_, offset): Promise<LaunchedToken> => {
+          const nonce = BigInt(start + offset);
+          const { poolAddress } = await readLaunchAddresses(
+            factoryAddress,
+            nonce,
+            emptyMetadata,
+          );
+          const addresses = await runGetMethod(poolAddress, "get_pool_addresses");
+          if (addresses.length < 2) {
+            throw new Error(`Launch ${nonce + 1n} returned incomplete pool addresses.`);
+          }
+          const deployedFactory = stackAddress(addresses, 0);
+          if (!deployedFactory.equals(factoryAddress)) {
+            throw new Error(`Launch ${nonce + 1n} does not belong to this factory.`);
+          }
+          return {
+            nonce,
+            poolAddress,
+            minterAddress: stackAddress(addresses, 1),
+          };
+        },
+      ),
+    );
+    tokens.push(...batch);
+  }
+  return tokens;
 }
 
 async function findActiveLaunch(
@@ -524,6 +571,10 @@ function App() {
   const [tonConnectUI] = useTonConnectUI();
   const [activePoolAddress, setActivePoolAddress] = useState(POOL_ADDRESS);
   const [activeMinterAddress, setActiveMinterAddress] = useState(MINTER_ADDRESS);
+  const [launchedTokens, setLaunchedTokens] = useState<LaunchedToken[]>([]);
+  const [loadingTokens, setLoadingTokens] = useState(true);
+  const [tokenListError, setTokenListError] = useState("");
+  const tokenListInitialized = useRef(false);
   const [poolAddressInput, setPoolAddressInput] = useState(POOL_ADDRESS.toString());
   const [minterAddressInput, setMinterAddressInput] = useState(MINTER_ADDRESS.toString());
   const [addressError, setAddressError] = useState("");
@@ -555,15 +606,9 @@ function App() {
   const [metadataUri, setMetadataUri] = useState("");
   const [createdLaunch, setCreatedLaunch] = useState<CreatedLaunch | null>(null);
   const [launchSubmitted, setLaunchSubmitted] = useState(false);
-  const [sellQuote, setSellQuote] = useState<{
-    tonOut: bigint;
-    forfeited: bigint;
-    breach: boolean;
-  } | null>(null);
   const [walletState, setWalletState] = useState<WalletState | null>(null);
   const [walletReadError, setWalletReadError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [quoting, setQuoting] = useState(false);
   const [walletBusy, setWalletBusy] = useState(false);
   const [confirmGraduation, setConfirmGraduation] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -682,6 +727,9 @@ function App() {
       setMarketCap(0n);
       setChartHistory(loadChartHistory(poolAddress));
       setWalletState(null);
+      setSellAmount("1");
+      setQuote(null);
+      setConfirmGraduation(false);
       setError("");
       setMessage("");
     } catch (cause) {
@@ -701,53 +749,67 @@ function App() {
     return () => window.clearInterval(timer);
   }, [refreshWallet]);
 
-  const getQuote = async () => {
-    setError("");
-    setMessage("");
-    setQuote(null);
-    setConfirmGraduation(false);
-    if (pool && pool.phase >= 3) {
-      setError(
-        pool.phase >= 4
-          ? "This pool has graduated; the contract blocks further buys."
-          : "This pool is graduating; the contract has stopped buys.",
-      );
-      return;
-    }
-    setQuoting(true);
-    try {
-      const amount = toNano(buyAmount);
-      if (amount < toNano("0.1") || amount > toNano(String(MAX_BUY))) {
-        throw new Error("Buy amount must be between 0.1 and 1 TON.");
+  useEffect(() => {
+    let cancelled = false;
+    const refreshLaunchedTokens = async () => {
+      try {
+        const tokens = await readLaunchedTokens(FACTORY_ADDRESS);
+        if (cancelled) return;
+        setLaunchedTokens(tokens);
+        setTokenListError("");
+        if (!tokenListInitialized.current) {
+          tokenListInitialized.current = true;
+          if (tokens.length > 0 && !tokens.some((token) => token.poolAddress.equals(activePoolAddress))) {
+            setActivePoolAddress(tokens[0].poolAddress);
+            setActiveMinterAddress(tokens[0].minterAddress);
+            setPoolAddressInput(tokens[0].poolAddress.toString());
+            setMinterAddressInput(tokens[0].minterAddress.toString());
+          }
+        }
+      } catch (cause) {
+        if (!cancelled) {
+          setTokenListError(
+            cause instanceof Error ? cause.message : "Could not load Rugdex launches.",
+          );
+        }
+      } finally {
+        if (!cancelled) setLoadingTokens(false);
       }
-      const result = await readBuyQuote(activePoolAddress, amount);
-      if (result === 0n) {
-        throw new Error(
-          "The contract returned no buy quote. The pool may have just graduated; refresh its state.",
-        );
-      }
-      setQuote(result);
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Could not get a buy quote.",
-      );
-    } finally {
-      setQuoting(false);
-    }
-  };
+    };
+    void refreshLaunchedTokens();
+    const timer = window.setInterval(() => void refreshLaunchedTokens(), 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [createdLaunch?.active]);
 
   const buy = async () => {
-    if (!wallet || !onTestnet || !isTradable || quote === null) return;
-    if (willGraduate && !confirmGraduation) {
-      setConfirmGraduation(true);
-      return;
-    }
+    if (!wallet || !onTestnet || !isTradable || !pool) return;
     setLoading(true);
     setError("");
     setMessage("");
     try {
       const amount = toNano(buyAmount);
-      const minTokensOut = (quote * 9_900n) / 10_000n;
+      if (amount < toNano("0.1") || amount > toNano(String(MAX_BUY))) {
+        throw new Error("Buy amount must be between 0.1 and 1 TON.");
+      }
+      const currentQuote = await readBuyQuote(activePoolAddress, amount);
+      if (currentQuote === 0n) {
+        throw new Error("This pool cannot fill the requested buy. Refresh pool state and try again.");
+      }
+      setQuote(currentQuote);
+      const projected = currentQuote < pool.tokenReserve
+        ? ((pool.tonReserve + amount) * TOTAL_SUPPLY) / (pool.tokenReserve - currentQuote)
+        : null;
+      const buyWillGraduate =
+        projected !== null && projected >= graduationThreshold(pool.tier);
+      if (buyWillGraduate && !confirmGraduation) {
+        setConfirmGraduation(true);
+        setMessage("This buy is estimated to graduate the pool. Review the warning, then confirm.");
+        return;
+      }
+      const minTokensOut = (currentQuote * 9_900n) / 10_000n;
       const deadline = Math.floor(Date.now() / 1000) + 600;
       const body = beginCell()
         .storeUint(0x52470102, 32)
@@ -781,39 +843,8 @@ function App() {
     }
   };
 
-  const getSellQuote = async () => {
-    setError("");
-    setMessage("");
-    setSellQuote(null);
-    setQuoting(true);
-    try {
-      const amount = parseTokenInput(sellAmount);
-      if (amount === null || amount < toNano("1")) {
-        throw new Error("Sell amount must be at least 1 token.");
-      }
-      if (walletState && amount > walletState.balance) {
-        throw new Error("Sell amount exceeds your token-wallet balance.");
-      }
-      if (pool && amount > TOTAL_SUPPLY - pool.tokenReserve) {
-        throw new Error("The pool cannot receive that many tokens back.");
-      }
-      if (!isTradable) {
-        throw new Error("This pool is graduating or has already graduated.");
-      }
-      const currentQuote = await readSellQuote(activePoolAddress, amount);
-      if (currentQuote.tonOut === 0n) {
-        throw new Error("This sell would return no TON; increase the sell amount.");
-      }
-      setSellQuote(currentQuote);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not get a sell quote.");
-    } finally {
-      setQuoting(false);
-    }
-  };
-
   const sell = async () => {
-    if (!walletAddress || !walletState || !onTestnet || !isTradable || !sellQuote) return;
+    if (!walletAddress || !walletState || !onTestnet || !isTradable || !pool) return;
     setLoading(true);
     setError("");
     setMessage("");
@@ -829,10 +860,7 @@ function App() {
       if (currentQuote.tonOut === 0n) {
         throw new Error("This sell would return no TON; increase the sell amount.");
       }
-      const minTonOut = (sellQuote.tonOut * 9_900n) / 10_000n;
-      if (currentQuote.tonOut < minTonOut) {
-        throw new Error("The sell quote moved beyond your slippage limit. Get a fresh quote.");
-      }
+      const minTonOut = (currentQuote.tonOut * 9_900n) / 10_000n;
       const deadline = Math.floor(Date.now() / 1000) + 600;
       const forwardPayload = beginCell()
         .storeCoins(minTonOut)
@@ -858,7 +886,6 @@ function App() {
           payload: body.toBoc().toString("base64"),
         }],
       });
-      setSellQuote(null);
       setMessage("Sell submitted. The wallet syncs with the pool after confirmation.");
       window.setTimeout(() => {
         void refresh();
@@ -1261,8 +1288,13 @@ function App() {
     launchSeedCoins <= selectedSeedRange[1];
 
   const isTradable = pool !== null && pool.phase < 3;
+  const selectedToken = launchedTokens.find((token) =>
+    token.poolAddress.equals(activePoolAddress),
+  ) ?? null;
+  const selectedTokenLabel = selectedToken
+    ? `Launch #${selectedToken.nonce + 1n}`
+    : `Pool ${shortenedAddress(activePoolAddress.toString())}`;
   const buyAmountCoins = parseTonInput(buyAmount);
-  const sellAmountCoins = parseTokenInput(sellAmount);
   const projectedMarketCap =
     pool !== null &&
     quote !== null &&
@@ -1356,8 +1388,8 @@ function App() {
             <div className="eyebrow"><span className="eyebrow-line" /> A NEW WAY TO LAUNCH ON TON</div>
             <h1>Find your next<br /><em>on-chain</em> move.</h1>
             <p className="hero-description">
-              Explore token launches powered by transparent, on-chain liquidity
-              curves. Start with the live Rugdex test pool.
+              Explore and trade Rugdex token launches powered by transparent,
+              on-chain liquidity curves.
             </p>
             <div className="hero-actions">
               <a className="button-primary" href="#trade">
@@ -1376,10 +1408,10 @@ function App() {
           <article className="trade-card hero-trade-card" id="trade">
             <div className="trade-heading">
               <div>
-                <span className="mini-label">LIVE TESTNET POOL</span>
+                <span className="mini-label">{selectedTokenLabel} · TESTNET</span>
                 <h2>{tradeMode === "buy" ? "Buy tokens" : "Sell tokens"}</h2>
               </div>
-              <div className="trade-token-mark">R</div>
+              <div className="trade-token-mark">T</div>
             </div>
             <div className="trade-mode-tabs" role="tablist" aria-label="Trade direction">
               <button
@@ -1389,7 +1421,6 @@ function App() {
                 onClick={() => {
                   setTradeMode("buy");
                   setQuote(null);
-                  setSellQuote(null);
                   setError("");
                 }}
               >
@@ -1402,13 +1433,54 @@ function App() {
                 onClick={() => {
                   setTradeMode("sell");
                   setQuote(null);
-                  setSellQuote(null);
                   setError("");
                 }}
               >
                 Sell
               </button>
             </div>
+            <label className="mini-label amount-label" htmlFor="launched-token">TOKEN</label>
+            <select
+              className="text-input token-select"
+              id="launched-token"
+              value={activePoolAddress.toString()}
+              disabled={loadingTokens || launchedTokens.length === 0}
+              onChange={(event) => {
+                const token = launchedTokens.find(
+                  (item) => item.poolAddress.toString() === event.target.value,
+                );
+                if (!token) return;
+                setActivePoolAddress(token.poolAddress);
+                setActiveMinterAddress(token.minterAddress);
+                setPoolAddressInput(token.poolAddress.toString());
+                setMinterAddressInput(token.minterAddress.toString());
+                setPool(null);
+                setMarketCap(0n);
+                setChartHistory(loadChartHistory(token.poolAddress));
+                setWalletState(null);
+                setSellAmount("1");
+                setQuote(null);
+                setConfirmGraduation(false);
+                setError("");
+                setMessage("");
+              }}
+            >
+              {loadingTokens && <option value={activePoolAddress.toString()}>Loading Rugdex launches…</option>}
+              {!loadingTokens && launchedTokens.length === 0 && (
+                <option value={activePoolAddress.toString()}>No deployed launches found</option>
+              )}
+              {launchedTokens.length > 0 &&
+                !selectedToken &&
+                <option value={activePoolAddress.toString()}>
+                  Current pool · {shortenedAddress(activePoolAddress.toString())}
+                </option>}
+              {launchedTokens.map((token) => (
+                <option key={token.poolAddress.toRawString()} value={token.poolAddress.toString()}>
+                  Launch #{token.nonce + 1n} · {shortenedAddress(token.minterAddress.toString())}
+                </option>
+              ))}
+            </select>
+            {tokenListError && <p className="inline-alert" role="alert">{tokenListError}</p>}
             {tradeMode === "buy" ? (
               <>
             <label className="mini-label amount-label" htmlFor="buy-amount">YOU PAY</label>
@@ -1459,7 +1531,7 @@ function App() {
               <span>
                 {quote !== null
                   ? `≥ ${formatTokens((quote * 9_900n) / 10_000n)}`
-                  : "Get a quote to preview"}
+                  : "Calculated at submission"}
               </span>
             </div>
             {projectedMarketCap !== null && (
@@ -1487,18 +1559,11 @@ function App() {
             {wallet && !onTestnet && (
               <p className="inline-alert">Switch your wallet network to TON testnet before trading.</p>
             )}
-            <div className="trade-actions">
-              <button
-                className="button-secondary"
-                onClick={() => void getQuote()}
-                disabled={quoting || !isTradable}
-              >
-                {quoting ? "Quoting…" : "Get quote"}
-              </button>
+            <div className="trade-actions single">
               <button
                 className="button-primary buy-button"
                 onClick={() => void buy()}
-                disabled={!wallet || !onTestnet || !isTradable || quote === null || loading}
+                disabled={!wallet || !onTestnet || !isTradable || loading}
               >
                 {loading
                   ? "Check your wallet…"
@@ -1525,12 +1590,11 @@ function App() {
                     disabled={!isTradable}
                     onChange={(event) => {
                       setSellAmount(event.target.value);
-                      setSellQuote(null);
                       setError("");
                     }}
                     aria-label="Token amount to sell"
                   />
-                  <span className="amount-currency">RUG</span>
+                  <span className="amount-currency">{selectedTokenLabel}</span>
                 </div>
                 <div className="quick-amounts" aria-label="Quick sell amounts">
                   {["25", "50", "75", "100"].map((percent) => (
@@ -1541,7 +1605,6 @@ function App() {
                         if (!walletState) return;
                         const nextAmount = (walletState.balance * BigInt(percent)) / 100n;
                         setSellAmount(fromNano(nextAmount));
-                        setSellQuote(null);
                         setError("");
                       }}
                     >
@@ -1551,20 +1614,8 @@ function App() {
                 </div>
                 <div className="receive-row">
                   <span className="mini-label">ESTIMATED TON OUT</span>
-                  <span>{sellQuote ? `≥ ${formatTon((sellQuote.tonOut * 9_900n) / 10_000n)} TON` : "Get a quote to preview"}</span>
+                  <span>Calculated at submission</span>
                 </div>
-                {sellQuote && (
-                  <div className={`quote-impact ${sellQuote.breach || sellQuote.forfeited > 0n ? "is-warning" : ""}`}>
-                    <span>
-                      {sellQuote.breach
-                        ? "This sell breaches the active floor"
-                        : sellQuote.forfeited > 0n
-                          ? "Closed-window token forfeiture (30%)"
-                          : "No sell forfeiture"}
-                    </span>
-                    <strong>{formatTokens(sellQuote.forfeited)} tokens</strong>
-                  </div>
-                )}
                 <p className="trade-note">
                   1% slippage protection · 30% token forfeiture if closed or the sell breaches the active floor · 0.4 TON gas included
                 </p>
@@ -1572,18 +1623,11 @@ function App() {
                 {wallet && onTestnet && walletReadError && (
                   <p className="inline-alert" role="alert">{walletReadError}</p>
                 )}
-                <div className="trade-actions">
-                  <button
-                    className="button-secondary"
-                    onClick={() => void getSellQuote()}
-                    disabled={quoting || !isTradable || !walletState}
-                  >
-                    {quoting ? "Quoting…" : "Get sell quote"}
-                  </button>
+                <div className="trade-actions single">
                   <button
                     className="button-primary buy-button"
                     onClick={() => void sell()}
-                    disabled={!wallet || !onTestnet || !isTradable || !sellQuote || loading || !walletState || walletState.operationPending}
+                    disabled={!wallet || !onTestnet || !isTradable || loading || !walletState || walletState.operationPending}
                   >
                     {loading ? "Check your wallet…" : "Sell tokens"}
                     {!loading && <span aria-hidden="true">↗</span>}
