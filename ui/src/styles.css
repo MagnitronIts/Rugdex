@@ -322,6 +322,15 @@ button:focus-visible, a:focus-visible, input:focus-visible {
 .launch-fields .text-input { margin-top: 8px; }
 .launch-fields select { color: #dce6de; }
 .launch-fields option { color: #10171b; }
+.launch-result { margin-top: 16px; border: 1px solid rgba(188,243,124,.2); border-radius: 9px; padding: 14px; background: rgba(188,243,124,.035); }
+.launch-result-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.launch-result-heading strong { color: var(--mint); font: 10px var(--mono); }
+.launch-result dl { display: grid; gap: 10px; margin: 14px 0; }
+.launch-result dl > div { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 10px; }
+.launch-result dt { color: var(--muted); font: 9px var(--mono); }
+.launch-result dd { min-width: 0; margin: 0; overflow-wrap: anywhere; font: 9px/1.6 var(--mono); }
+.launch-result dd a { color: #dce6de; }
+.launch-result dd a:hover { color: var(--mint); }
 .factory-admin { margin-top: 24px; border-top: 1px solid var(--line); padding-top: 18px; }
 .account-card { min-width: 0; }
 .account-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 12px; margin: 22px 0 18px; }

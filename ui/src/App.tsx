@@ -14,7 +14,7 @@ const MINTER_ADDRESS = Address.parse(
   "kQDqEVtx4mXRKdrvYPmcnKVX1t1KdrN674aXQzn9y3JwnFoW",
 );
 const FACTORY_ADDRESS = Address.parse(
-  "EQCQobRAxSBO4YnJtfTL2tf_n2O6Qdi7uSJJbWX68_9RRaSJ",
+  "kQCMm8_wWpPGMrg0GYDLpQeyGh_wBaxL5aWW4IsTnxWOPzHM",
 );
 const TEST_TON_WITHDRAWAL_ADDRESS = "0QAMhoqQYSKuIKdEM__8D-aud3kidRC9Qx41Sriq8AKCIpWV";
 const TEST_TON_WITHDRAWAL_WALLET = Address.parse(TEST_TON_WITHDRAWAL_ADDRESS);
@@ -32,6 +32,12 @@ const GRADUATION_THRESHOLDS = [
   toNano("60000"),
   toNano("200"),
 ];
+const LAUNCH_SEED_RANGES: Record<number, readonly [bigint, bigint]> = {
+  0: [toNano("50"), toNano("50")],
+  1: [toNano("500"), toNano("2000")],
+  2: [toNano("250"), toNano("250")],
+  3: [toNano("0.5"), toNano("0.5")],
+};
 const TIER_SELL_FLOORS: Record<number, readonly number[]> = {
   0: [3000, 9000, 15000],
   1: [10000, 25000, 50000],
@@ -89,6 +95,23 @@ type FactoryState = {
   paused: boolean;
   launchCount: bigint;
   testProfileEnabled: boolean;
+};
+
+type LaunchAddresses = {
+  poolAddress: Address;
+  minterAddress: Address;
+  escrowAddress: Address;
+  lockerAddress: Address;
+};
+
+type ActiveLaunch = LaunchAddresses & {
+  state: PoolState;
+  marketCap: bigint;
+};
+
+type CreatedLaunch = LaunchAddresses & {
+  factoryAddress: Address;
+  active: boolean;
 };
 
 type ChartPoint = {
@@ -173,9 +196,7 @@ async function runGetMethod(
   args: string[] = [],
 ): Promise<(bigint | Cell)[]> {
   const query = new URLSearchParams();
-  if (args.length > 0) {
-    query.set("args", args.join(","));
-  }
+  args.forEach((arg) => query.append("args", arg));
   const queryString = args.length > 0 ? `?${query.toString()}` : "";
   const response = await fetch(
     `${TON_API_ENDPOINT}/${account.toString()}/methods/${encodeURIComponent(method)}${queryString}`,
@@ -223,6 +244,83 @@ function stackAddress(values: (bigint | Cell)[], index: number): Address {
 
 function stackBoolean(values: (bigint | Cell)[], index: number): boolean {
   return stackNumber(values, index) !== 0n;
+}
+
+async function readFactoryState(address: Address): Promise<FactoryState> {
+  const [factory, testProfile] = await Promise.all([
+    runGetMethod(address, "get_factory_state"),
+    runGetMethod(address, "get_test_profile_enabled"),
+  ]);
+  if (factory.length < 6 || testProfile.length < 1) {
+    throw new Error("Factory returned incomplete state.");
+  }
+  return {
+    adminAddress: stackAddress(factory, 0),
+    treasuryAddress: stackAddress(factory, 1),
+    dedustFactoryAddress: stackAddress(factory, 2),
+    dedustNativeVaultAddress: stackAddress(factory, 3),
+    paused: stackBoolean(factory, 4),
+    launchCount: stackNumber(factory, 5),
+    testProfileEnabled: stackBoolean(testProfile, 0),
+  };
+}
+
+async function readLaunchAddresses(
+  factoryAddress: Address,
+  nonce: bigint,
+  metadata: Cell,
+): Promise<LaunchAddresses> {
+  const result = await runGetMethod(factoryAddress, "get_launch_addresses", [
+    nonce.toString(),
+    metadata.toBoc().toString("base64"),
+  ]);
+  if (result.length < 4) {
+    throw new Error("Factory returned incomplete launch addresses.");
+  }
+  return {
+    poolAddress: stackAddress(result, 0),
+    minterAddress: stackAddress(result, 1),
+    escrowAddress: stackAddress(result, 2),
+    lockerAddress: stackAddress(result, 3),
+  };
+}
+
+async function findActiveLaunch(
+  factoryAddress: Address,
+  firstNonce: bigint,
+  latestNonce: bigint,
+  tier: number,
+  metadata: Cell,
+  firstAddresses: LaunchAddresses,
+): Promise<ActiveLaunch> {
+  let lastError = "No deployed launch matched the submitted profile.";
+  const searchEnd = latestNonce < firstNonce + 5n ? latestNonce : firstNonce + 5n;
+  for (let nonce = firstNonce; nonce < searchEnd; nonce += 1n) {
+    let addresses: LaunchAddresses;
+    try {
+      addresses = nonce === firstNonce
+        ? firstAddresses
+        : await readLaunchAddresses(factoryAddress, nonce, metadata);
+    } catch (cause) {
+      lastError = cause instanceof Error ? cause.message : "Could not derive launch addresses.";
+      continue;
+    }
+
+    try {
+      const current = await readPoolState(addresses.poolAddress, addresses.minterAddress);
+      if (
+        current.state.factoryAddress.equals(factoryAddress) &&
+        current.state.minterAddress.equals(addresses.minterAddress) &&
+        current.state.tier === tier
+      ) {
+        return { ...addresses, state: current.state, marketCap: current.marketCap };
+      }
+      lastError = "A deployed pool did not match the selected factory and profile.";
+    } catch (cause) {
+      lastError = cause instanceof Error ? cause.message : "The new pool is not visible yet.";
+    }
+  }
+  throw new Error(lastError);
 }
 
 function formatTon(amount: bigint): string {
@@ -432,9 +530,11 @@ function App() {
   const [factoryTreasury, setFactoryTreasury] = useState("");
   const [factoryDedust, setFactoryDedust] = useState("");
   const [factoryNativeVault, setFactoryNativeVault] = useState("");
-  const [launchTier, setLaunchTier] = useState("0");
-  const [launchSeed, setLaunchSeed] = useState("50");
+  const [launchTier, setLaunchTier] = useState("3");
+  const [launchSeed, setLaunchSeed] = useState("0.5");
   const [metadataUri, setMetadataUri] = useState("");
+  const [createdLaunch, setCreatedLaunch] = useState<CreatedLaunch | null>(null);
+  const [launchSubmitted, setLaunchSubmitted] = useState(false);
   const [sellQuote, setSellQuote] = useState<{
     tonOut: bigint;
     forfeited: bigint;
@@ -870,22 +970,7 @@ function App() {
     state: FactoryState;
   }> => {
     const address = Address.parse(factoryAddressInput.trim());
-    const [factory, testProfile] = await Promise.all([
-      runGetMethod(address, "get_factory_state"),
-      runGetMethod(address, "get_test_profile_enabled"),
-    ]);
-    if (factory.length < 6 || testProfile.length < 1) {
-      throw new Error("Factory returned incomplete state.");
-    }
-    const state = {
-      adminAddress: stackAddress(factory, 0),
-      treasuryAddress: stackAddress(factory, 1),
-      dedustFactoryAddress: stackAddress(factory, 2),
-      dedustNativeVaultAddress: stackAddress(factory, 3),
-      paused: stackBoolean(factory, 4),
-      launchCount: stackNumber(factory, 5),
-      testProfileEnabled: stackBoolean(testProfile, 0),
-    };
+    const state = await readFactoryState(address);
     setFactoryInfo(state);
     setFactoryTreasury(state.treasuryAddress.toString());
     setFactoryDedust(state.dedustFactoryAddress.toString());
@@ -908,11 +993,59 @@ function App() {
     void checkFactory();
   }, []);
 
+  const activateCreatedLaunch = (
+    launch: CreatedLaunch,
+    poolState: PoolState,
+    launchMarketCap: bigint,
+  ) => {
+    setActivePoolAddress(launch.poolAddress);
+    setActiveMinterAddress(launch.minterAddress);
+    setPoolAddressInput(launch.poolAddress.toString());
+    setMinterAddressInput(launch.minterAddress.toString());
+    setPool(poolState);
+    setMarketCap(launchMarketCap);
+    setChartHistory(loadChartHistory(launch.poolAddress));
+    setWalletState(null);
+    setError("");
+    setMessage("");
+    setCreatedLaunch({ ...launch, active: true });
+  };
+
+  const loadCreatedLaunch = async () => {
+    if (!createdLaunch) return;
+    setFactoryBusy(true);
+    setFactoryError("");
+    try {
+      const current = await readPoolState(
+        createdLaunch.poolAddress,
+        createdLaunch.minterAddress,
+      );
+      if (
+        !current.state.factoryAddress.equals(createdLaunch.factoryAddress) ||
+        !current.state.minterAddress.equals(createdLaunch.minterAddress)
+      ) {
+        throw new Error("The generated addresses do not match an active launch.");
+      }
+      activateCreatedLaunch(createdLaunch, current.state, current.marketCap);
+      setFactoryMessage("Launch verified and loaded in the trading view.");
+    } catch (cause) {
+      setFactoryError(
+        cause instanceof Error
+          ? cause.message
+          : "The launch contracts are not available yet. Try again shortly.",
+      );
+    } finally {
+      setFactoryBusy(false);
+    }
+  };
+
   const createLaunch = async () => {
     if (!walletAddress || !onTestnet) return;
     setFactoryBusy(true);
     setFactoryError("");
     setFactoryMessage("");
+    setCreatedLaunch(null);
+    setLaunchSubmitted(false);
     try {
       const { address: factory, state } = await inspectFactory();
       if (state.paused) throw new Error("This factory is paused.");
@@ -921,20 +1054,22 @@ function App() {
         throw new Error("This factory does not have the test profile enabled.");
       }
       const seedTon = parseTonInput(launchSeed);
-      const seedRange: Record<number, [bigint, bigint]> = {
-        0: [toNano("50"), toNano("50")],
-        1: [toNano("500"), toNano("2000")],
-        2: [toNano("250"), toNano("250")],
-        3: [toNano("0.5"), toNano("0.5")],
-      };
-      const range = seedRange[tier];
+      const range = LAUNCH_SEED_RANGES[tier];
       if (!range || seedTon === null || seedTon < range[0] || seedTon > range[1]) {
         throw new Error("Seed amount is outside the selected profile's permitted range.");
       }
-      if (!metadataUri.startsWith("https://") || new TextEncoder().encode(metadataUri).length > 120) {
+      const metadataUrl = metadataUri.trim();
+      let metadataProtocol: string;
+      try {
+        metadataProtocol = new URL(metadataUrl).protocol;
+      } catch {
+        throw new Error("Enter a valid HTTPS metadata JSON URL.");
+      }
+      if (metadataProtocol !== "https:" || new TextEncoder().encode(metadataUrl).length > 120) {
         throw new Error("Enter an HTTPS metadata JSON URL no longer than 120 bytes.");
       }
-      const metadata = beginCell().storeUint(1, 8).storeStringTail(metadataUri).endCell();
+      const metadata = beginCell().storeUint(1, 8).storeStringTail(metadataUrl).endCell();
+      const addresses = await readLaunchAddresses(factory, state.launchCount, metadata);
       const body = beginCell()
         .storeUint(0x52470001, 32)
         .storeUint(BigInt(Date.now()), 64)
@@ -952,14 +1087,58 @@ function App() {
           payload: body.toBoc().toString("base64"),
         }],
       });
-      setFactoryMessage(
-        `Launch submitted to factory (${state.launchCount.toString()} existing launches). Check the factory trace for the deployed pool and token addresses.`,
+      const launch: CreatedLaunch = {
+        factoryAddress: factory,
+        ...addresses,
+        active: false,
+      };
+      setCreatedLaunch(launch);
+      setLaunchSubmitted(true);
+      setFactoryMessage("Wallet approved. Waiting for the launch contracts to appear on testnet.");
+
+      let lastError = "The factory has not processed this launch yet.";
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 2_500));
+        }
+        try {
+          const currentFactory = await readFactoryState(factory);
+          setFactoryInfo(currentFactory);
+          if (currentFactory.launchCount <= state.launchCount) continue;
+
+          const currentPool = await findActiveLaunch(
+            factory,
+            state.launchCount,
+            currentFactory.launchCount,
+            tier,
+            metadata,
+            addresses,
+          );
+          const activeLaunch: CreatedLaunch = {
+            factoryAddress: factory,
+            poolAddress: currentPool.poolAddress,
+            minterAddress: currentPool.minterAddress,
+            escrowAddress: currentPool.escrowAddress,
+            lockerAddress: currentPool.lockerAddress,
+            active: false,
+          };
+          activateCreatedLaunch(activeLaunch, currentPool.state, currentPool.marketCap);
+          setFactoryMessage("Launch created and loaded in the trading view.");
+          return;
+        } catch (cause) {
+          lastError = cause instanceof Error
+            ? cause.message
+            : "The testnet RPC has not confirmed the launch.";
+        }
+      }
+      throw new Error(
+        `The wallet approved the launch, but its pool is not confirmed yet. The predicted addresses are shown below; retry loading in a few seconds. ${lastError}`,
       );
-      window.setTimeout(() => void checkFactory(), 8_000);
     } catch (cause) {
       setFactoryError(cause instanceof Error ? cause.message : "Could not create the launch.");
     } finally {
       setFactoryBusy(false);
+      setLaunchSubmitted(false);
     }
   };
 
@@ -1051,6 +1230,15 @@ function App() {
     !!walletAddress && !!factoryInfo && walletAddress.equals(factoryInfo.adminAddress);
   const isTestWithdrawalWallet =
     !!walletAddress && walletAddress.equals(TEST_TON_WITHDRAWAL_WALLET);
+  const selectedSeedRange = LAUNCH_SEED_RANGES[Number(launchTier)];
+  const launchSeedCoins = parseTonInput(launchSeed);
+  const launchFundingRequired =
+    launchSeedCoins === null ? null : launchSeedCoins + toNano("3.5");
+  const launchSeedValid =
+    selectedSeedRange !== undefined &&
+    launchSeedCoins !== null &&
+    launchSeedCoins >= selectedSeedRange[0] &&
+    launchSeedCoins <= selectedSeedRange[1];
 
   const isTradable = pool !== null && pool.phase < 3;
   const buyAmountCoins = parseTonInput(buyAmount);
@@ -1133,6 +1321,7 @@ function App() {
         <nav className="main-nav" aria-label="Main navigation">
           <a href="#chart">Explore</a>
           <a href="#trade">Trade</a>
+          <a href="#launch">Launch</a>
           <a href="#about">About</a>
         </nav>
         <div className="header-actions">
@@ -1422,13 +1611,13 @@ function App() {
           </div>
         </section>
 
-        <section className="account-section launch-section" aria-label="Create a token launch">
+        <section id="launch" className="account-section launch-section" aria-label="Create a token launch">
           <div className="section-heading">
             <div>
               <span className="eyebrow">RUGDEX LAUNCHPAD</span>
               <h2>Start a token launch.</h2>
             </div>
-            <p>Create a launch through a configured testnet factory. The factory address must be supplied by your deployment operator.</p>
+            <p>Choose a launch profile, provide a hosted TEP-64 metadata JSON URL, and approve the testnet transaction. Pool and token addresses appear here once they are live.</p>
           </div>
           <article className="details-card launch-card">
             <div className="details-heading">
@@ -1479,7 +1668,17 @@ function App() {
               </div>
               <div>
                 <label className="mini-label" htmlFor="launch-seed">SEED AMOUNT (TON)</label>
-                <input className="text-input" id="launch-seed" type="number" min="0.5" step="any" value={launchSeed} onChange={(event) => setLaunchSeed(event.target.value)} />
+                <input
+                  className="text-input"
+                  id="launch-seed"
+                  type="number"
+                  min={selectedSeedRange ? formatTon(selectedSeedRange[0]) : undefined}
+                  max={selectedSeedRange ? formatTon(selectedSeedRange[1]) : undefined}
+                  step="any"
+                  inputMode="decimal"
+                  value={launchSeed}
+                  onChange={(event) => setLaunchSeed(event.target.value)}
+                />
               </div>
             </div>
             <label className="mini-label amount-label" htmlFor="metadata-uri">TEP-64 METADATA JSON URL</label>
@@ -1491,18 +1690,61 @@ function App() {
               onChange={(event) => setMetadataUri(event.target.value)}
               placeholder="https://example.com/token-metadata.json"
             />
-            <p className="trade-note">The URL is stored as standard off-chain Jetton metadata. The JSON should include at least <code>name</code>, <code>symbol</code>, and <code>image</code>. Budget seed + 3.5 TON for deployment and graduation reserves.</p>
+            <p className="trade-note">
+              The HTTPS URL is stored as standard off-chain Jetton metadata. Its JSON should include <code>name</code>, <code>symbol</code>, and <code>image</code>. Seed range: {selectedSeedRange ? `${formatTon(selectedSeedRange[0])}–${formatTon(selectedSeedRange[1])} TON` : "unavailable"}.
+              {launchFundingRequired !== null && ` Wallet send: ${formatTon(launchFundingRequired)} TON (seed plus deployment/reserve budget), excluding wallet fees.`}
+            </p>
             {wallet && !onTestnet && <p className="inline-alert">Switch the connected wallet to TON testnet.</p>}
             {!wallet && <p className="wallet-hint">Connect a testnet wallet to create launches.</p>}
             {factoryError && <p className="inline-alert" role="alert">{factoryError}</p>}
             {factoryMessage && <p className="inline-success" role="status">{factoryMessage}</p>}
+            {createdLaunch && (
+              <div className="launch-result" role="status">
+                <div className="launch-result-heading">
+                  <span className="mini-label">CREATED LAUNCH</span>
+                  <strong>{createdLaunch.active ? "Verified and loaded" : "Waiting for testnet confirmation"}</strong>
+                </div>
+                <dl>
+                  {([
+                    ["Pool", createdLaunch.poolAddress],
+                    ["Jetton master", createdLaunch.minterAddress],
+                    ["Escrow", createdLaunch.escrowAddress],
+                    ["LP locker", createdLaunch.lockerAddress],
+                  ] as const).map(([label, address]) => (
+                    <div key={label}>
+                      <dt>{label}</dt>
+                      <dd>
+                        <a
+                          href={`https://testnet.tonviewer.com/${address.toString()}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {address.toString()}
+                        </a>
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+                {createdLaunch.active ? (
+                  <a className="button-secondary" href="#trade">Trade this launch</a>
+                ) : (
+                  <button
+                    className="button-secondary"
+                    onClick={() => void loadCreatedLaunch()}
+                    disabled={factoryBusy}
+                  >
+                    {factoryBusy ? "Checking testnet…" : "Check and load launch"}
+                  </button>
+                )}
+              </div>
+            )}
             <div className="account-actions">
               <button
                 className="button-primary"
                 onClick={() => void createLaunch()}
-                disabled={!wallet || !onTestnet || !factoryAddressInput.trim() || !factoryInfo || factoryInfo.paused || (launchTier === "3" && !factoryInfo.testProfileEnabled) || factoryBusy}
+                disabled={!wallet || !onTestnet || !factoryAddressInput.trim() || !factoryInfo || factoryInfo.paused || !launchSeedValid || (launchTier === "3" && !factoryInfo.testProfileEnabled) || factoryBusy}
               >
-                {factoryBusy ? "Check your wallet…" : "Create launch"}
+                {factoryBusy ? launchSubmitted ? "Waiting for launch…" : "Check your wallet…" : "Create launch"}
               </button>
               {factoryInfo?.paused && <span className="trade-note">The factory is currently paused.</span>}
             </div>
