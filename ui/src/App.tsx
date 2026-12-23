@@ -203,6 +203,22 @@ function parseTonApiInteger(value: string): bigint {
   return BigInt(value);
 }
 
+let tonApiRequestQueue: Promise<void> = Promise.resolve();
+let lastTonApiRequestAt = 0;
+
+function enqueueTonApiRequest<T>(request: () => Promise<T>): Promise<T> {
+  const result = tonApiRequestQueue.then(async () => {
+    const waitMs = Math.max(0, 500 - (Date.now() - lastTonApiRequestAt));
+    if (waitMs > 0) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs));
+    }
+    lastTonApiRequestAt = Date.now();
+    return request();
+  });
+  tonApiRequestQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
+
 async function runGetMethod(
   account: Address,
   method: string,
@@ -214,8 +230,8 @@ async function runGetMethod(
   const url = `${TON_API_ENDPOINT}/${account.toString()}/methods/${encodeURIComponent(method)}${queryString}`;
   let response: Response;
   for (let attempt = 0; ; attempt += 1) {
-    response = await fetch(url);
-    if (response.status !== 429 || attempt >= 2) break;
+    response = await enqueueTonApiRequest(() => fetch(url));
+    if (response.status !== 429 || attempt >= 4) break;
 
     const retryAfter = response.headers.get("Retry-After");
     const retryAfterSeconds = retryAfter === null ? Number.NaN : Number(retryAfter);
@@ -224,8 +240,8 @@ async function runGetMethod(
       ? Math.max(0, retryAfterSeconds * 1000)
       : Number.isFinite(retryAfterDate)
         ? Math.max(0, retryAfterDate - Date.now())
-        : 1000 * (attempt + 1);
-    await new Promise<void>((resolve) => window.setTimeout(resolve, Math.min(delay, 10_000)));
+        : Math.min(30_000, 1000 * 2 ** attempt) + Math.random() * 250;
+    await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
   }
   if (!response.ok) {
     const message =
@@ -739,13 +755,13 @@ function App() {
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 20_000);
+    const timer = window.setInterval(() => void refresh(), 60_000);
     return () => window.clearInterval(timer);
   }, [refresh]);
 
   useEffect(() => {
     void refreshWallet();
-    const timer = window.setInterval(() => void refreshWallet(), 20_000);
+    const timer = window.setInterval(() => void refreshWallet(), 60_000);
     return () => window.clearInterval(timer);
   }, [refreshWallet]);
 
@@ -777,7 +793,7 @@ function App() {
       }
     };
     void refreshLaunchedTokens();
-    const timer = window.setInterval(() => void refreshLaunchedTokens(), 60_000);
+    const timer = window.setInterval(() => void refreshLaunchedTokens(), 300_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
