@@ -1330,6 +1330,10 @@ function App() {
       ? (pool.tonReserve * grossSellTokensAfterFee) /
         (pool.tokenReserve + grossSellTokensAfterFee)
       : null;
+  const forfeitedTonValue =
+    pool !== null && sellQuote !== null && pool.tokenReserve > 0n
+      ? (pool.tonReserve * sellQuote.forfeited) / pool.tokenReserve
+      : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -1707,7 +1711,7 @@ function App() {
                   </span>
                   <strong>
                     {sellQuote
-                      ? `${formatTokens(sellQuote.forfeited)} tokens`
+                      ? `${formatTokens(sellQuote.forfeited)} tokens · ~${forfeitedTonValue === null ? "—" : formatTon(forfeitedTonValue)} TON`
                       : sellQuoteError
                         ? "Unavailable"
                         : sellAmountCoins !== null && sellAmountCoins >= toNano("1")
@@ -1717,7 +1721,7 @@ function App() {
                 </div>
                 {sellQuoteError && <p className="inline-alert" role="status">{sellQuoteError}</p>}
                 <p className="trade-note">
-                  Gross estimate includes all entered tokens; actual TON is lower when forfeiture applies. · 1% slippage · 0.4 TON gas
+                  Forfeit row shows token amount and approximate TON spot value. Gross estimate includes all entered tokens; actual TON is lower when forfeiture applies. · 1% slippage · 0.4 TON gas
                 </p>
                 {!wallet && <p className="wallet-hint">Connect a TON testnet wallet to sell.</p>}
                 {wallet && onTestnet && walletReadError && (
