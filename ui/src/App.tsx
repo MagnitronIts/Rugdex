@@ -92,6 +92,7 @@ function App() {
   const [buyAmount, setBuyAmount] = useState("0.1");
   const [quote, setQuote] = useState<bigint | null>(null);
   const [loading, setLoading] = useState(false);
+  const [quoting, setQuoting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -134,6 +135,7 @@ function App() {
     setError("");
     setMessage("");
     setQuote(null);
+    setQuoting(true);
     try {
       const amount = toNano(buyAmount);
       if (amount < toNano("0.1") || amount > toNano(String(MAX_BUY))) {
@@ -148,6 +150,8 @@ function App() {
       setError(
         cause instanceof Error ? cause.message : "Could not get a buy quote.",
       );
+    } finally {
+      setQuoting(false);
     }
   };
 
@@ -194,156 +198,257 @@ function App() {
   const walletAddress = wallet?.account.address
     ? Address.parse(wallet.account.address).toString()
     : "";
+  const graduationProgress =
+    marketCap > 0n
+      ? Math.min(Number((marketCap * 10_000n) / toNano("20")) / 100, 100)
+      : 0;
 
   return (
-    <main className="shell">
-      <header className="topbar">
-        <a className="brand" href="#top">
+    <div className="site-shell">
+      <header className="site-header">
+        <a className="brand" href="#top" aria-label="Rugdex home">
           <span className="brand-mark">R</span>
-          <span>Rugdex</span>
+          <span className="brand-copy">
+            <strong>RUGDEX</strong>
+            <small>ON TON</small>
+          </span>
         </a>
-        <TonConnectButton />
+        <nav className="main-nav" aria-label="Main navigation">
+          <a href="#launch">Explore</a>
+          <a href="#trade">Trade</a>
+          <a href="#about">About</a>
+        </nav>
+        <div className="header-actions">
+          <span className="network-chip"><i /> TON TESTNET</span>
+          <div className="connect-control"><TonConnectButton /></div>
+        </div>
       </header>
 
-      <section className="hero" id="top">
-        <div className="eyebrow"><span className="dot" /> TON TESTNET · MOCK DEDUST</div>
-        <h1>Try the launch pool.</h1>
-        <p className="intro">
-          This is a test-only token pool. Connect a testnet wallet to view the
-          pool and make a small buy.
-        </p>
-        <div className="warning">
-          Testnet tokens only. These tokens have no real value. Never enter a
-          mainnet wallet transaction here.
-        </div>
-      </section>
-
-      <section className="stats" aria-label="Pool statistics">
-        <article className="stat">
-          <span>Pool status</span>
-          <strong>{pool ? phases[pool.phase] ?? "Unknown" : "Loading..."}</strong>
-        </article>
-        <article className="stat">
-          <span>Test tier</span>
-          <strong>{pool?.tier === 3 ? "Small seed" : pool ? `Tier ${pool.tier}` : "—"}</strong>
-        </article>
-        <article className="stat">
-          <span>TON in pool</span>
-          <strong>{pool ? `${formatTon(pool.tonReserve)} TON` : "—"}</strong>
-        </article>
-        <article className="stat">
-          <span>Spot market cap</span>
-          <strong>{pool ? `${formatTon(marketCap)} TON` : "—"}</strong>
-        </article>
-        <article className="stat">
-          <span>Pool token reserve</span>
-          <strong>{pool ? formatTokens(pool.tokenReserve) : "—"}</strong>
-        </article>
-      </section>
-
-      <section className="trade-grid">
-        <article className="card trade-card">
-          <div className="card-heading">
-            <div>
-              <span className="eyebrow">BUY</span>
-              <h2>Get test tokens</h2>
+      <main id="top">
+        <section className="hero">
+          <div className="hero-copy">
+            <div className="eyebrow"><span className="eyebrow-line" /> A NEW WAY TO LAUNCH ON TON</div>
+            <h1>Find your next<br /><em>on-chain</em> move.</h1>
+            <p className="hero-description">
+              Explore token launches powered by transparent, on-chain liquidity
+              curves. Start with the live Rugdex test pool.
+            </p>
+            <div className="hero-actions">
+              <a className="button-primary" href="#launch">
+                Explore the launch <span aria-hidden="true">↘</span>
+              </a>
+              <a className="text-link" href={tonViewerUrl} target="_blank" rel="noreferrer">
+                View on Tonviewer <span aria-hidden="true">↗</span>
+              </a>
             </div>
-            <button
-              className="icon-button"
-              onClick={() => void refresh()}
-              disabled={refreshing}
-              aria-label="Refresh pool"
-            >
-              {refreshing ? "…" : "↻"}
-            </button>
+            <div className="hero-assurance">
+              <span className="assurance-icon">!</span>
+              Testnet only. Tokens have no real-world value.
+            </div>
           </div>
 
-          <label className="field-label" htmlFor="buy-amount">
-            Amount to buy
-          </label>
-          <div className="amount-input">
-            <input
-              id="buy-amount"
-              type="number"
-              min="0.1"
-              max={MAX_BUY}
-              step="0.1"
-              inputMode="decimal"
-              value={buyAmount}
-              onChange={(event) => {
-                setBuyAmount(event.target.value);
-                setQuote(null);
-              }}
-            />
-            <span>TON</span>
+          <aside className="feature-card" aria-label="Live test pool summary">
+            <div className="feature-card-glow" />
+            <div className="feature-topline">
+              <span className="live-label"><i /> LIVE ON-CHAIN</span>
+              <button
+                className="refresh-button"
+                onClick={() => void refresh()}
+                disabled={refreshing}
+                aria-label="Refresh pool data"
+                title="Refresh pool data"
+              >
+                {refreshing ? "…" : "↻"}
+              </button>
+            </div>
+            <div className="token-emblem" aria-hidden="true">
+              <span>R</span>
+              <i className="emblem-orbit orbit-one" />
+              <i className="emblem-orbit orbit-two" />
+            </div>
+            <div className="feature-title-row">
+              <div>
+                <span className="mini-label">RUGDEX · GENESIS POOL</span>
+                <h2>First launch</h2>
+              </div>
+              <span className={`status-badge ${pool?.phase === 1 ? "is-open" : ""}`}>
+                {pool ? phases[pool.phase] ?? "Unknown" : "Reading"}
+              </span>
+            </div>
+            <div className="feature-market">
+              <div>
+                <span className="mini-label">SPOT MARKET CAP</span>
+                <strong>
+                  {pool ? <>{formatTon(marketCap)} <small>TON</small></> : "—"}
+                </strong>
+              </div>
+              <a href={tonViewerUrl} target="_blank" rel="noreferrer" aria-label="Open pool in Tonviewer">↗</a>
+            </div>
+            <div className="progress-heading">
+              <span>Graduation progress</span>
+              <span>{graduationProgress.toFixed(2)}%</span>
+            </div>
+            <div className="progress-track">
+              <span style={{ width: `${graduationProgress}%` }} />
+            </div>
+            <div className="progress-foot">
+              <span>{pool ? `${formatTon(pool.tonReserve)} TON in pool` : "Loading pool…"}</span>
+              <span>20 TON threshold</span>
+            </div>
+          </aside>
+        </section>
+
+        <section className="metrics-strip" aria-label="Live pool metrics">
+          <div className="metric">
+            <span className="mini-label">POOL STATUS</span>
+            <strong>{pool ? phases[pool.phase] ?? "Unknown" : "Connecting…"}</strong>
           </div>
-          <p className="helper">
-            0.1–1 TON per buy. The wallet request includes 0.25 TON for
-            transaction gas; unused gas is returned by the contract.
-          </p>
-
-          {quote !== null && (
-            <div className="quote">
-              <span>Estimated output (1% slippage protection)</span>
-              <strong>{formatTokens((quote * 9_900n) / 10_000n)} tokens minimum</strong>
-            </div>
-          )}
-
-          {!wallet && (
-            <p className="helper">Connect a wallet to make a testnet buy.</p>
-          )}
-          {wallet && !onTestnet && (
-            <p className="error">Switch your wallet to TON testnet before trading.</p>
-          )}
-          <div className="button-row">
-            <button className="secondary-button" onClick={() => void getQuote()}>
-              Get quote
-            </button>
-            <button
-              className="primary-button"
-              onClick={() => void buy()}
-              disabled={!wallet || !onTestnet || quote === null || loading}
-            >
-              {loading ? "Waiting for wallet..." : "Buy tokens"}
-            </button>
+          <div className="metric">
+            <span className="mini-label">TON RESERVE</span>
+            <strong>{pool ? `${formatTon(pool.tonReserve)} TON` : "—"}</strong>
           </div>
-          {message && <p className="success" role="status">{message}</p>}
-          {error && <p className="error" role="alert">{error}</p>}
-        </article>
+          <div className="metric">
+            <span className="mini-label">TOKEN RESERVE</span>
+            <strong>{pool ? formatTokens(pool.tokenReserve) : "—"}</strong>
+          </div>
+          <div className="metric">
+            <span className="mini-label">LAUNCH PROFILE</span>
+            <strong>{pool?.tier === 3 ? "Test · Small seed" : pool ? `Tier ${pool.tier}` : "—"}</strong>
+          </div>
+          <div className="metrics-source">
+            <span className="source-pulse" />
+            Live contract data
+            <span>·</span>
+            TON testnet
+          </div>
+        </section>
 
-        <article className="card details-card">
-          <span className="eyebrow">ON-CHAIN DETAILS</span>
-          <h2>Current test launch</h2>
-          <dl>
+        <section className="market-section" id="launch">
+          <div className="section-heading">
             <div>
-              <dt>Pool</dt>
-              <dd><a href={tonViewerUrl} target="_blank" rel="noreferrer">{shortenedAddress(POOL_ADDRESS.toString())}</a></dd>
+              <span className="eyebrow">THE TEST LAUNCH</span>
+              <h2>Trade the curve.</h2>
             </div>
-            <div>
-              <dt>Jetton master</dt>
-              <dd><a href={minterUrl} target="_blank" rel="noreferrer">{shortenedAddress(MINTER_ADDRESS.toString())}</a></dd>
-            </div>
-            <div>
-              <dt>Connected wallet</dt>
-              <dd>{walletAddress ? shortenedAddress(walletAddress) : "Not connected"}</dd>
-            </div>
-            <div>
-              <dt>Graduation threshold</dt>
-              <dd>20 TON spot market cap</dd>
-            </div>
-          </dl>
-          <p className="helper">
-            This launch uses placeholder token metadata and DeDust mock
-            contracts. It is not a real exchange listing.
-          </p>
-        </article>
-      </section>
+            <p>Quotes and pool stats are read directly from the deployed testnet contracts.</p>
+          </div>
 
-      <footer>
-        <span>Rugdex testnet demo</span>
-        <a href={tonViewerUrl} target="_blank" rel="noreferrer">View pool in Tonviewer ↗</a>
+          <div className="market-grid">
+            <article className="trade-card" id="trade">
+              <div className="trade-heading">
+                <div>
+                  <span className="mini-label">BUY FROM THE POOL</span>
+                  <h3>Swap TON</h3>
+                </div>
+                <div className="trade-token-mark">R</div>
+              </div>
+              <label className="mini-label amount-label" htmlFor="buy-amount">YOU PAY</label>
+              <div className="amount-box">
+                <input
+                  id="buy-amount"
+                  type="number"
+                  min="0.1"
+                  max={MAX_BUY}
+                  step="0.1"
+                  inputMode="decimal"
+                  value={buyAmount}
+                  onChange={(event) => {
+                    setBuyAmount(event.target.value);
+                    setQuote(null);
+                    setError("");
+                  }}
+                  aria-label="TON amount to buy with"
+                />
+                <span className="amount-currency"><b className="ton-symbol">T</b> TON</span>
+              </div>
+              <div className="quick-amounts" aria-label="Quick buy amounts">
+                {["0.1", "0.25", "0.5", "1"].map((amount) => (
+                  <button
+                    key={amount}
+                    className={buyAmount === amount ? "selected" : ""}
+                    onClick={() => {
+                      setBuyAmount(amount);
+                      setQuote(null);
+                      setError("");
+                    }}
+                  >
+                    {amount}
+                  </button>
+                ))}
+              </div>
+              <div className="receive-row">
+                <span className="mini-label">YOU RECEIVE</span>
+                <span>
+                  {quote !== null
+                    ? `≥ ${formatTokens((quote * 9_900n) / 10_000n)}`
+                    : "Get a quote to preview"}
+                </span>
+              </div>
+              <p className="trade-note">0.1–1 TON per buy · 1% slippage protection · 0.25 TON gas included</p>
+              {!wallet && <p className="wallet-hint">Connect a testnet wallet to submit a buy.</p>}
+              {wallet && !onTestnet && (
+                <p className="inline-alert">Switch your wallet network to TON testnet before trading.</p>
+              )}
+              {error && <p className="inline-alert" role="alert">{error}</p>}
+              {message && <p className="inline-success" role="status">{message}</p>}
+              <div className="trade-actions">
+                <button className="button-secondary" onClick={() => void getQuote()} disabled={quoting}>
+                  {quoting ? "Quoting…" : "Get quote"}
+                </button>
+                <button
+                  className="button-primary buy-button"
+                  onClick={() => void buy()}
+                  disabled={!wallet || !onTestnet || quote === null || loading}
+                >
+                  {loading ? "Check your wallet…" : "Buy test tokens"}
+                  {!loading && <span aria-hidden="true">↗</span>}
+                </button>
+              </div>
+            </article>
+
+            <aside className="details-card" id="about">
+              <div className="details-heading">
+                <div>
+                  <span className="mini-label">POOL DETAILS</span>
+                  <h3>Built on-chain.</h3>
+                </div>
+                <span className="chain-mark">TON</span>
+              </div>
+              <p className="details-copy">
+                Inspect the live contracts behind this test launch. Nothing here is sourced from the simulator.
+              </p>
+              <dl className="address-list">
+                <div>
+                  <dt>Launch pool</dt>
+                  <dd><a href={tonViewerUrl} target="_blank" rel="noreferrer">{shortenedAddress(POOL_ADDRESS.toString())}<span>↗</span></a></dd>
+                </div>
+                <div>
+                  <dt>Jetton master</dt>
+                  <dd><a href={minterUrl} target="_blank" rel="noreferrer">{shortenedAddress(MINTER_ADDRESS.toString())}<span>↗</span></a></dd>
+                </div>
+                <div>
+                  <dt>Your wallet</dt>
+                  <dd>{walletAddress ? shortenedAddress(walletAddress) : "Not connected"}</dd>
+                </div>
+                <div>
+                  <dt>Graduation target</dt>
+                  <dd>20 TON market cap</dd>
+                </div>
+              </dl>
+              <div className="testnet-callout">
+                <span className="callout-icon">i</span>
+                <p>Testnet token only. The pool uses placeholder metadata and mock DeDust contracts; it is not a real exchange listing.</p>
+              </div>
+            </aside>
+          </div>
+        </section>
+      </main>
+
+      <footer className="site-footer">
+        <a className="footer-brand" href="#top">RUGDEX <span>ON TON</span></a>
+        <span>Independent testnet interface · No simulator connection</span>
+        <a href={tonViewerUrl} target="_blank" rel="noreferrer">View pool on Tonviewer ↗</a>
       </footer>
-    </main>
+    </div>
   );
 }
 
