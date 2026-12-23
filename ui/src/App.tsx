@@ -603,6 +603,12 @@ function App() {
   const [quote, setQuote] = useState<bigint | null>(null);
   const [tradeMode, setTradeMode] = useState<"buy" | "sell">("buy");
   const [sellAmount, setSellAmount] = useState("1");
+  const [sellQuote, setSellQuote] = useState<{
+    tonOut: bigint;
+    forfeited: bigint;
+    breach: boolean;
+  } | null>(null);
+  const [sellQuoteError, setSellQuoteError] = useState("");
   const [transferDestination, setTransferDestination] = useState("");
   const [transferAmount, setTransferAmount] = useState("1");
   const [burnAmount, setBurnAmount] = useState("1");
@@ -1311,6 +1317,44 @@ function App() {
     ? `Launch #${selectedToken.nonce + 1n}`
     : `Pool ${shortenedAddress(activePoolAddress.toString())}`;
   const buyAmountCoins = parseTonInput(buyAmount);
+  const sellAmountCoins = parseTokenInput(sellAmount);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSellQuote(null);
+    setSellQuoteError("");
+    if (
+      tradeMode !== "sell" ||
+      !isTradable ||
+      sellAmountCoins === null ||
+      sellAmountCoins < toNano("1")
+    ) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = window.setTimeout(() => {
+      void readSellQuote(activePoolAddress, sellAmountCoins).then(
+        (result) => {
+          if (!cancelled) setSellQuote(result);
+        },
+        (cause: unknown) => {
+          if (!cancelled) {
+            setSellQuoteError(
+              cause instanceof Error ? cause.message : "Could not estimate this sell.",
+            );
+          }
+        },
+      );
+    }, 500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activePoolAddress, isTradable, pool, sellAmountCoins, tradeMode]);
+
   const projectedMarketCap =
     pool !== null &&
     quote !== null &&
@@ -1630,8 +1674,33 @@ function App() {
                 </div>
                 <div className="receive-row">
                   <span className="mini-label">ESTIMATED TON OUT</span>
-                  <span>Calculated at submission</span>
+                  <span>
+                    {sellQuote
+                      ? `≥ ${formatTon((sellQuote.tonOut * 9_900n) / 10_000n)} TON`
+                      : sellQuoteError
+                        ? "Estimate unavailable"
+                        : sellAmountCoins !== null && sellAmountCoins >= toNano("1")
+                          ? "Updating estimate…"
+                          : "Enter at least 1 token"}
+                  </span>
                 </div>
+                <div className={`quote-impact${sellQuote && sellQuote.forfeited > 0n ? " is-warning" : ""}`}>
+                  <span>
+                    {sellQuote?.breach
+                      ? "Estimated forfeit · sell crosses floor"
+                      : "Estimated tokens forfeited"}
+                  </span>
+                  <strong>
+                    {sellQuote
+                      ? `${formatTokens(sellQuote.forfeited)} tokens`
+                      : sellQuoteError
+                        ? "Unavailable"
+                        : sellAmountCoins !== null && sellAmountCoins >= toNano("1")
+                          ? "Calculating…"
+                          : "—"}
+                  </strong>
+                </div>
+                {sellQuoteError && <p className="inline-alert" role="status">{sellQuoteError}</p>}
                 <p className="trade-note">
                   1% slippage protection · 30% token forfeiture if closed or the sell breaches the active floor · 0.4 TON gas included
                 </p>
