@@ -2009,7 +2009,7 @@ function App() {
               <div className="account-stats">
                 <div><span className="mini-label">TOKEN BALANCE</span><strong>{walletState ? formatTokens(walletState.balance) : "—"}</strong></div>
                 <div><span className="mini-label">CLAIMABLE REWARDS</span><strong>{walletState ? formatTokens(walletState.claimableRewards) : "—"}</strong></div>
-                <div><span className="mini-label">POOL REWARD POT</span><strong>{pool ? `${formatTon(pool.rewardPot)} TON` : "—"}</strong></div>
+                <div><span className="mini-label">UNDISTRIBUTED REWARDS</span><strong>{pool ? `${formatTokens(pool.rewardPot)} tokens` : "—"}</strong></div>
                 <div><span className="mini-label">ACTIVE WINDOW</span><strong>{pool ? `${pool.window} · ${pool.holdAccumSec}s hold` : "—"}</strong></div>
               </div>
               <div className="account-actions">
@@ -2028,7 +2028,7 @@ function App() {
                   Claim TON refund
                 </button>
               </div>
-              <p className="trade-note">Reward estimate applies the contract’s loyalty formula and is capped by the currently allocated reward balance. Refund claim is available only when this wallet has a recorded refund.</p>
+              <p className="trade-note">Undistributed token rewards are allocated to eligible holders over future buys; the claimable amount is this wallet’s accrued share, capped by allocated rewards. Unclaimed rewards return to the pot when a holder sells. Refund claim is available only when this wallet has a recorded refund.</p>
             </article>
 
             <article className="details-card account-card">
