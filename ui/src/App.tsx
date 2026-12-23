@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Address, beginCell, fromNano, toNano } from "@ton/core";
+import { Buffer } from "buffer";
+import { Address, beginCell, Cell, fromNano, toNano } from "@ton/core";
 import {
   TonConnectButton,
   useTonConnectUI,
@@ -12,12 +13,34 @@ const POOL_ADDRESS = Address.parse(
 const MINTER_ADDRESS = Address.parse(
   "kQDqEVtx4mXRKdrvYPmcnKVX1t1KdrN674aXQzn9y3JwnFoW",
 );
+const FACTORY_ADDRESS = Address.parse(
+  "EQCQobRAxSBO4YnJtfTL2tf_n2O6Qdi7uSJJbWX68_9RRaSJ",
+);
+const TEST_TON_WITHDRAWAL_ADDRESS = "0QAMhoqQYSKuIKdEM__8D-aud3kidRC9Qx41Sriq8AKCIpWV";
+const TEST_TON_WITHDRAWAL_WALLET = Address.parse(TEST_TON_WITHDRAWAL_ADDRESS);
 const TESTNET_CHAIN = "-3";
 const BUY_GAS = toNano("0.25");
+const SELL_GAS = toNano("0.4");
+const CLAIM_GAS = toNano("0.25");
+const POOL_ACTION_GAS = toNano("0.5");
+const WALLET_TRANSFER_GAS = toNano("0.2");
 const MAX_BUY = 1;
 const TOTAL_SUPPLY = 1_000_000_000n * 1_000_000_000n;
-const GRADUATION_THRESHOLD = toNano("20");
+const GRADUATION_THRESHOLDS = [
+  toNano("20000"),
+  toNano("150000"),
+  toNano("60000"),
+  toNano("200"),
+];
+const TIER_SELL_FLOORS: Record<number, readonly number[]> = {
+  0: [3000, 9000, 15000],
+  1: [10000, 25000, 50000],
+  2: [60000, 180000, 420000],
+  3: [30, 90, 150],
+};
+const REWARD_SCALE = 1_000_000_000_000_000_000_000_000n;
 const TON_API_ENDPOINT = "https://testnet.tonapi.io/v2/blockchain/accounts";
+const CHART_HISTORY_LIMIT = 500;
 
 type PoolState = {
   phase: number;
@@ -25,7 +48,47 @@ type PoolState = {
   window: number;
   tonReserve: bigint;
   tokenReserve: bigint;
+  unpairedTokens: bigint;
+  rewardPot: bigint;
+  allocatedRewards: bigint;
   launchTime: number;
+  holdAccumSec: number;
+  lastAboveAt: number;
+  buySeq: number;
+  closedAfterBuySeq: number;
+  graduationFeePaid: bigint;
+  lockedTon: bigint;
+  graduationTokenDeposit: bigint;
+  tonDepositSent: boolean;
+  tokenDepositSent: boolean;
+  escrowBurnSent: boolean;
+  lpLocked: boolean;
+  minterGraduated: boolean;
+  factoryAddress: Address;
+  minterAddress: Address;
+  escrowAddress: Address;
+  lockerAddress: Address;
+  treasuryAddress: Address;
+};
+
+type WalletState = {
+  address: Address;
+  balance: bigint;
+  loyaltyBalance: bigint;
+  pendingRewards: bigint;
+  claimableRewards: bigint;
+  graduated: boolean;
+  operationPending: boolean;
+};
+
+type FactoryState = {
+  adminAddress: Address;
+  treasuryAddress: Address;
+  dedustFactoryAddress: Address;
+  dedustNativeVaultAddress: Address;
+  paused: boolean;
+  launchCount: bigint;
+  testProfileEnabled: boolean;
 };
 
 type ChartPoint = {
@@ -38,11 +101,53 @@ const phases = ["Locked", "Open", "Closed", "Graduating", "Graduated"];
 type TonApiMethodResult = {
   success: boolean;
   exit_code: number;
-  stack: { type: string; num?: string }[];
+  stack: { type: string; num?: string; cell?: string }[];
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function chartHistoryKey(address: Address): string {
+  return `rugdex:chart:${address.toRawString()}`;
+}
+
+function loadChartHistory(address: Address): ChartPoint[] {
+  try {
+    const raw = window.localStorage.getItem(chartHistoryKey(address));
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error("Cached chart data is not an array.");
+    return parsed.map((item): ChartPoint => {
+      if (
+        !isRecord(item) ||
+        typeof item.timestamp !== "number" ||
+        !Number.isSafeInteger(item.timestamp) ||
+        typeof item.marketCap !== "string" ||
+        !/^\d+$/.test(item.marketCap)
+      ) {
+        throw new Error("Cached chart data contains an invalid sample.");
+      }
+      return { timestamp: item.timestamp, marketCap: BigInt(item.marketCap) };
+    }).slice(-CHART_HISTORY_LIMIT);
+  } catch (cause) {
+    console.warn("Could not load saved chart samples.", cause);
+    return [];
+  }
+}
+
+function saveChartHistory(address: Address, points: ChartPoint[]): void {
+  try {
+    window.localStorage.setItem(
+      chartHistoryKey(address),
+      JSON.stringify(points.map(({ timestamp, marketCap }) => ({
+        timestamp,
+        marketCap: marketCap.toString(),
+      }))),
+    );
+  } catch (cause) {
+    console.warn("Could not save chart samples.", cause);
+  }
 }
 
 function isTonApiMethodResult(value: unknown): value is TonApiMethodResult {
@@ -56,22 +161,24 @@ function isTonApiMethodResult(value: unknown): value is TonApiMethodResult {
       (item) =>
         isRecord(item) &&
         typeof item.type === "string" &&
-        (item.num === undefined || typeof item.num === "string"),
+          (item.num === undefined || typeof item.num === "string") &&
+          (item.cell === undefined || typeof item.cell === "string"),
     )
   );
 }
 
-async function runGetMethod(method: string, args: bigint[] = []): Promise<bigint[]> {
+async function runGetMethod(
+  account: Address,
+  method: string,
+  args: string[] = [],
+): Promise<(bigint | Cell)[]> {
   const query = new URLSearchParams();
   if (args.length > 0) {
-    query.set(
-      "args",
-      args.map((value) => `0x${value.toString(16)}`).join(","),
-    );
+    query.set("args", args.join(","));
   }
   const queryString = args.length > 0 ? `?${query.toString()}` : "";
   const response = await fetch(
-    `${TON_API_ENDPOINT}/${POOL_ADDRESS.toString()}/methods/${encodeURIComponent(method)}${queryString}`,
+    `${TON_API_ENDPOINT}/${account.toString()}/methods/${encodeURIComponent(method)}${queryString}`,
   );
   if (!response.ok) {
     const message =
@@ -88,11 +195,34 @@ async function runGetMethod(method: string, args: bigint[] = []): Promise<bigint
     throw new Error(`Contract read failed with exit code ${result.exit_code}.`);
   }
   return result.stack.map((item) => {
-    if (item.type !== "num" || typeof item.num !== "string") {
-      throw new Error("Contract returned an unsupported stack value.");
+    if (item.type === "num" && typeof item.num === "string") {
+      return BigInt(item.num);
     }
-    return BigInt(item.num);
+    if (item.type === "cell" && typeof item.cell === "string") {
+      return Cell.fromBoc(Buffer.from(item.cell, "hex"))[0];
+    }
+    throw new Error("Contract returned an unsupported stack value.");
   });
+}
+
+function stackNumber(values: (bigint | Cell)[], index: number): bigint {
+  const value = values[index];
+  if (typeof value !== "bigint") {
+    throw new Error("Contract returned an unexpected value.");
+  }
+  return value;
+}
+
+function stackAddress(values: (bigint | Cell)[], index: number): Address {
+  const value = values[index];
+  if (!(value instanceof Cell)) {
+    throw new Error("Contract returned an unexpected address.");
+  }
+  return value.beginParse().loadAddress();
+}
+
+function stackBoolean(values: (bigint | Cell)[], index: number): boolean {
+  return stackNumber(values, index) !== 0n;
 }
 
 function formatTon(amount: bigint): string {
@@ -105,6 +235,14 @@ function formatTonValue(amount: number): string {
   return amount.toLocaleString(undefined, { maximumFractionDigits: 4 });
 }
 
+function formatUsdtFromTon(amount: bigint, tonUsdPrice: number | null): string {
+  if (tonUsdPrice === null) return "USDT unavailable";
+  const usd = Number(fromNano(amount)) * tonUsdPrice;
+  return `$${usd.toLocaleString(undefined, {
+    maximumFractionDigits: usd < 1000 ? 2 : 0,
+  })}`;
+}
+
 function parseTonInput(value: string): bigint | null {
   if (!/^(?:\d+|\d*\.\d+)$/.test(value)) return null;
   try {
@@ -112,6 +250,10 @@ function parseTonInput(value: string): bigint | null {
   } catch {
     return null;
   }
+}
+
+function parseTokenInput(value: string): bigint | null {
+  return parseTonInput(value);
 }
 
 function formatTokens(amount: bigint): string {
@@ -124,76 +266,260 @@ function shortenedAddress(address: string): string {
   return `${address.slice(0, 8)}...${address.slice(-6)}`;
 }
 
-async function readPoolState(): Promise<{
+function graduationThreshold(tier: number): bigint {
+  return GRADUATION_THRESHOLDS[tier] ?? GRADUATION_THRESHOLDS[3];
+}
+
+async function readPoolState(
+  poolAddress: Address,
+  minterAddress: Address,
+): Promise<{
   state: PoolState;
   marketCap: bigint;
 }> {
-  const [stateResult, marketCapResult] = await Promise.all([
-    runGetMethod("get_pool_state"),
-    runGetMethod("get_spot_market_cap"),
+  const [stateResult, marketCapResult, gate, grad, addresses, minterGraduated] = await Promise.all([
+    runGetMethod(poolAddress, "get_pool_state"),
+    runGetMethod(poolAddress, "get_spot_market_cap"),
+    runGetMethod(poolAddress, "get_gate_state"),
+    runGetMethod(poolAddress, "get_graduation_state"),
+    runGetMethod(poolAddress, "get_pool_addresses"),
+    runGetMethod(minterAddress, "is_graduated"),
   ]);
-  if (stateResult.length < 9 || marketCapResult.length < 1) {
+  if (
+    stateResult.length < 9 ||
+    marketCapResult.length < 1 ||
+    gate.length < 6 ||
+    grad.length < 8 ||
+    addresses.length < 5 ||
+    minterGraduated.length < 1
+  ) {
     throw new Error("The pool returned incomplete state.");
   }
   const state: PoolState = {
-    phase: Number(stateResult[0]),
-    tier: Number(stateResult[1]),
-    window: Number(stateResult[2]),
-    tonReserve: stateResult[3],
-    tokenReserve: stateResult[4],
-    launchTime: Number(stateResult[8]),
+    phase: Number(stackNumber(stateResult, 0)),
+    tier: Number(stackNumber(stateResult, 1)),
+    window: Number(stackNumber(stateResult, 2)),
+    tonReserve: stackNumber(stateResult, 3),
+    tokenReserve: stackNumber(stateResult, 4),
+    unpairedTokens: stackNumber(stateResult, 5),
+    rewardPot: stackNumber(stateResult, 6),
+    allocatedRewards: stackNumber(stateResult, 7),
+    launchTime: Number(stackNumber(stateResult, 8)),
+    holdAccumSec: Number(stackNumber(gate, 2)),
+    lastAboveAt: Number(stackNumber(gate, 3)),
+    buySeq: Number(stackNumber(gate, 4)),
+    closedAfterBuySeq: Number(stackNumber(gate, 5)),
+    graduationFeePaid: stackNumber(grad, 1),
+    lockedTon: stackNumber(grad, 2),
+    graduationTokenDeposit: stackNumber(grad, 3),
+    tonDepositSent: stackBoolean(grad, 4),
+    tokenDepositSent: stackBoolean(grad, 5),
+    escrowBurnSent: stackBoolean(grad, 6),
+    lpLocked: stackBoolean(grad, 7),
+    minterGraduated: stackBoolean(minterGraduated, 0),
+    factoryAddress: stackAddress(addresses, 0),
+    minterAddress: stackAddress(addresses, 1),
+    escrowAddress: stackAddress(addresses, 2),
+    lockerAddress: stackAddress(addresses, 3),
+    treasuryAddress: stackAddress(addresses, 4),
   };
 
-  return { state, marketCap: marketCapResult[0] };
+  return { state, marketCap: stackNumber(marketCapResult, 0) };
 }
 
-async function readBuyQuote(amount: bigint): Promise<bigint> {
-  const result = await runGetMethod("get_quote_buy", [amount]);
+async function readBuyQuote(poolAddress: Address, amount: bigint): Promise<bigint> {
+  const result = await runGetMethod(poolAddress, "get_quote_buy", [
+    `0x${amount.toString(16)}`,
+  ]);
   if (result.length < 1) {
     throw new Error("The pool returned an empty buy quote.");
   }
-  return result[0];
+  return stackNumber(result, 0);
+}
+
+async function readSellQuote(poolAddress: Address, amount: bigint): Promise<{
+  tonOut: bigint;
+  forfeited: bigint;
+  breach: boolean;
+}> {
+  const result = await runGetMethod(poolAddress, "get_quote_sell", [
+    `0x${amount.toString(16)}`,
+  ]);
+  if (result.length < 3) {
+    throw new Error("The pool returned an incomplete sell quote.");
+  }
+  return {
+    tonOut: stackNumber(result, 0),
+    forfeited: stackNumber(result, 1),
+    breach: stackBoolean(result, 2),
+  };
+}
+
+async function readWalletState(
+  owner: Address,
+  poolAddress: Address,
+  minterAddress: Address,
+): Promise<WalletState> {
+  const walletAddressResult = await runGetMethod(
+    minterAddress,
+    "get_wallet_address",
+    [owner.toRawString()],
+  );
+  if (walletAddressResult.length < 1) {
+    throw new Error("The token contract returned no wallet address.");
+  }
+  const address = stackAddress(walletAddressResult, 0);
+  const [walletData, loyalty, globals, pool] = await Promise.all([
+    runGetMethod(address, "get_wallet_data"),
+    runGetMethod(address, "get_loyalty_data"),
+    runGetMethod(poolAddress, "get_loyalty_globals"),
+    runGetMethod(poolAddress, "get_pool_state"),
+  ]);
+  if (walletData.length < 1 || loyalty.length < 7 || globals.length < 5 || pool.length < 8) {
+    throw new Error("The token wallet returned incomplete state.");
+  }
+  const holderBalance = stackNumber(loyalty, 0);
+  const holderAge = stackNumber(loyalty, 1);
+  const accA1 = stackNumber(globals, 2);
+  const accA2 = stackNumber(globals, 3);
+  const debtA1 = stackNumber(loyalty, 2);
+  const debtA2 = stackNumber(loyalty, 3);
+  const deltaA1 = accA1 >= debtA1 ? accA1 - debtA1 : 0n;
+  const deltaA2 = accA2 >= debtA2 ? accA2 - debtA2 : 0n;
+  const term1 = holderBalance * deltaA1;
+  const term2 = holderAge * deltaA2;
+  const earned = term1 > term2 ? (term1 - term2) / REWARD_SCALE : 0n;
+  const claimable = stackNumber(loyalty, 4) + earned;
+  return {
+    address,
+    balance: stackNumber(walletData, 0),
+    loyaltyBalance: holderBalance,
+    pendingRewards: stackNumber(loyalty, 4),
+    claimableRewards: claimable < stackNumber(pool, 7) ? claimable : stackNumber(pool, 7),
+    graduated: stackBoolean(loyalty, 5),
+    operationPending: stackBoolean(loyalty, 6),
+  };
 }
 
 function App() {
   const wallet = useTonWallet();
   const [tonConnectUI] = useTonConnectUI();
+  const [activePoolAddress, setActivePoolAddress] = useState(POOL_ADDRESS);
+  const [activeMinterAddress, setActiveMinterAddress] = useState(MINTER_ADDRESS);
+  const [poolAddressInput, setPoolAddressInput] = useState(POOL_ADDRESS.toString());
+  const [minterAddressInput, setMinterAddressInput] = useState(MINTER_ADDRESS.toString());
+  const [addressError, setAddressError] = useState("");
   const [pool, setPool] = useState<PoolState | null>(null);
   const [marketCap, setMarketCap] = useState<bigint>(0n);
-  const [chartHistory, setChartHistory] = useState<ChartPoint[]>([]);
+  const [chartHistory, setChartHistory] = useState<ChartPoint[]>(() =>
+    loadChartHistory(POOL_ADDRESS),
+  );
   const [buyAmount, setBuyAmount] = useState("0.1");
   const [quote, setQuote] = useState<bigint | null>(null);
+  const [tradeMode, setTradeMode] = useState<"buy" | "sell">("buy");
+  const [sellAmount, setSellAmount] = useState("1");
+  const [transferDestination, setTransferDestination] = useState("");
+  const [transferAmount, setTransferAmount] = useState("1");
+  const [burnAmount, setBurnAmount] = useState("1");
+  const [factoryAddressInput, setFactoryAddressInput] = useState(FACTORY_ADDRESS.toString());
+  const [factoryInfo, setFactoryInfo] = useState<FactoryState | null>(null);
+  const [factoryError, setFactoryError] = useState("");
+  const [factoryMessage, setFactoryMessage] = useState("");
+  const [factoryBusy, setFactoryBusy] = useState(false);
+  const [withdrawBusy, setWithdrawBusy] = useState(false);
+  const [withdrawMessage, setWithdrawMessage] = useState("");
+  const [withdrawError, setWithdrawError] = useState("");
+  const [factoryTreasury, setFactoryTreasury] = useState("");
+  const [factoryDedust, setFactoryDedust] = useState("");
+  const [factoryNativeVault, setFactoryNativeVault] = useState("");
+  const [launchTier, setLaunchTier] = useState("0");
+  const [launchSeed, setLaunchSeed] = useState("50");
+  const [metadataUri, setMetadataUri] = useState("");
+  const [sellQuote, setSellQuote] = useState<{
+    tonOut: bigint;
+    forfeited: bigint;
+    breach: boolean;
+  } | null>(null);
+  const [walletState, setWalletState] = useState<WalletState | null>(null);
+  const [walletReadError, setWalletReadError] = useState("");
   const [loading, setLoading] = useState(false);
   const [quoting, setQuoting] = useState(false);
+  const [walletBusy, setWalletBusy] = useState(false);
   const [confirmGraduation, setConfirmGraduation] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [tonUsdPrice, setTonUsdPrice] = useState<number | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    let cancelled = false;
+    const refreshPrice = async () => {
+      try {
+        const response = await fetch(
+          "https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd",
+        );
+        if (!response.ok) return;
+        const data: unknown = await response.json();
+        if (
+          typeof data === "object" &&
+          data !== null &&
+          "the-open-network" in data &&
+          typeof (data as Record<string, unknown>)["the-open-network"] === "object"
+        ) {
+          const ton = (data as Record<string, { usd?: unknown }>)["the-open-network"];
+          if (typeof ton.usd === "number" && ton.usd > 0) {
+            if (!cancelled) setTonUsdPrice(ton.usd);
+          }
+        }
+      } catch {
+        // Market-cap calculations remain TON-native when the display feed is unavailable.
+      }
+    };
+    void refreshPrice();
+    const timer = window.setInterval(() => void refreshPrice(), 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
   const onTestnet = wallet?.account.chain === TESTNET_CHAIN;
+  const walletAddress = useMemo(
+    () => wallet?.account.address ? Address.parse(wallet.account.address) : null,
+    [wallet?.account.address],
+  );
   const tonViewerUrl = useMemo(
-    () => `https://testnet.tonviewer.com/${POOL_ADDRESS.toString()}`,
-    [],
+    () => `https://testnet.tonviewer.com/${activePoolAddress.toString()}`,
+    [activePoolAddress],
   );
   const minterUrl = useMemo(
-    () => `https://testnet.tonviewer.com/${MINTER_ADDRESS.toString()}`,
-    [],
+    () => `https://testnet.tonviewer.com/${activeMinterAddress.toString()}`,
+    [activeMinterAddress],
   );
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
     setError("");
     try {
-      const current = await readPoolState();
+      const current = await readPoolState(activePoolAddress, activeMinterAddress);
+      if (!current.state.minterAddress.equals(activeMinterAddress)) {
+        throw new Error("The selected jetton master does not match this pool.");
+      }
       setPool(current.state);
       if (current.marketCap > 0n) {
         setMarketCap(current.marketCap);
-        setChartHistory((points) =>
-          [
+        setChartHistory((points) => {
+          if (points.at(-1)?.marketCap === current.marketCap) return points;
+          const next = [
             ...points,
-            { timestamp: Date.now(), marketCap: current.marketCap },
-          ].slice(-60),
-        );
+            {
+              timestamp: Math.max(Date.now(), (points.at(-1)?.timestamp ?? 0) + 1),
+              marketCap: current.marketCap,
+            },
+          ].slice(-CHART_HISTORY_LIMIT);
+          saveChartHistory(activePoolAddress, next);
+          return next;
+        });
       }
     } catch (cause) {
       setError(
@@ -204,13 +530,56 @@ function App() {
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [activeMinterAddress, activePoolAddress]);
+
+  const refreshWallet = useCallback(async () => {
+    if (!walletAddress || !onTestnet) {
+      setWalletState(null);
+      setWalletReadError("");
+      return;
+    }
+    try {
+      setWalletState(
+        await readWalletState(walletAddress, activePoolAddress, activeMinterAddress),
+      );
+      setWalletReadError("");
+    } catch (cause) {
+      setWalletState(null);
+      setWalletReadError(
+        cause instanceof Error ? cause.message : "Could not read your token wallet.",
+      );
+    }
+  }, [activeMinterAddress, activePoolAddress, onTestnet, walletAddress]);
+
+  const applyPoolAddresses = () => {
+    setAddressError("");
+    try {
+      const poolAddress = Address.parse(poolAddressInput.trim());
+      const minterAddress = Address.parse(minterAddressInput.trim());
+      setActivePoolAddress(poolAddress);
+      setActiveMinterAddress(minterAddress);
+      setPool(null);
+      setMarketCap(0n);
+      setChartHistory(loadChartHistory(poolAddress));
+      setWalletState(null);
+      setError("");
+      setMessage("");
+    } catch (cause) {
+      setAddressError(cause instanceof Error ? cause.message : "Enter valid TON addresses.");
+    }
+  };
 
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => void refresh(), 20_000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    void refreshWallet();
+    const timer = window.setInterval(() => void refreshWallet(), 20_000);
+    return () => window.clearInterval(timer);
+  }, [refreshWallet]);
 
   const getQuote = async () => {
     setError("");
@@ -231,7 +600,7 @@ function App() {
       if (amount < toNano("0.1") || amount > toNano(String(MAX_BUY))) {
         throw new Error("Buy amount must be between 0.1 and 1 TON.");
       }
-      const result = await readBuyQuote(amount);
+      const result = await readBuyQuote(activePoolAddress, amount);
       if (result === 0n) {
         throw new Error(
           "The contract returned no buy quote. The pool may have just graduated; refresh its state.",
@@ -273,15 +642,15 @@ function App() {
         network: TESTNET_CHAIN,
         messages: [
           {
-            address: POOL_ADDRESS.toString(),
+            address: activePoolAddress.toString(),
             amount: (amount + BUY_GAS).toString(),
             payload: body.toBoc().toString("base64"),
           },
         ],
       });
-      setMessage("Transaction sent. Pool balances will refresh after confirmation.");
       setQuote(null);
       setConfirmGraduation(false);
+      setMessage("Buy submitted. Pool balances will refresh after confirmation.");
       window.setTimeout(() => void refresh(), 5_000);
     } catch (cause) {
       setError(
@@ -292,11 +661,400 @@ function App() {
     }
   };
 
-  const walletAddress = wallet?.account.address
-    ? Address.parse(wallet.account.address).toString()
-    : "";
+  const getSellQuote = async () => {
+    setError("");
+    setMessage("");
+    setSellQuote(null);
+    setQuoting(true);
+    try {
+      const amount = parseTokenInput(sellAmount);
+      if (amount === null || amount < toNano("1")) {
+        throw new Error("Sell amount must be at least 1 token.");
+      }
+      if (walletState && amount > walletState.balance) {
+        throw new Error("Sell amount exceeds your token-wallet balance.");
+      }
+      if (pool && amount > TOTAL_SUPPLY - pool.tokenReserve) {
+        throw new Error("The pool cannot receive that many tokens back.");
+      }
+      if (!isTradable) {
+        throw new Error("This pool is graduating or has already graduated.");
+      }
+      const currentQuote = await readSellQuote(activePoolAddress, amount);
+      if (currentQuote.tonOut === 0n) {
+        throw new Error("This sell would return no TON; increase the sell amount.");
+      }
+      setSellQuote(currentQuote);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not get a sell quote.");
+    } finally {
+      setQuoting(false);
+    }
+  };
+
+  const sell = async () => {
+    if (!walletAddress || !walletState || !onTestnet || !isTradable || !sellQuote) return;
+    setLoading(true);
+    setError("");
+    setMessage("");
+    try {
+      const amount = parseTokenInput(sellAmount);
+      if (amount === null || amount < toNano("1") || amount > walletState.balance) {
+        throw new Error("Enter a sell amount between 1 token and your wallet balance.");
+      }
+      if (amount > TOTAL_SUPPLY - pool.tokenReserve) {
+        throw new Error("The pool cannot receive that many tokens back.");
+      }
+      const currentQuote = await readSellQuote(activePoolAddress, amount);
+      if (currentQuote.tonOut === 0n) {
+        throw new Error("This sell would return no TON; increase the sell amount.");
+      }
+      const minTonOut = (sellQuote.tonOut * 9_900n) / 10_000n;
+      if (currentQuote.tonOut < minTonOut) {
+        throw new Error("The sell quote moved beyond your slippage limit. Get a fresh quote.");
+      }
+      const deadline = Math.floor(Date.now() / 1000) + 600;
+      const forwardPayload = beginCell()
+        .storeCoins(minTonOut)
+        .storeUint(deadline, 64)
+        .endCell();
+      const body = beginCell()
+        .storeUint(0x0f8a7ea5, 32)
+        .storeUint(BigInt(Date.now()), 64)
+        .storeCoins(amount)
+        .storeAddress(activePoolAddress)
+        .storeAddress(walletAddress)
+        .storeBit(0)
+        .storeCoins(toNano("0.15"))
+        .storeBit(1)
+        .storeRef(forwardPayload)
+        .endCell();
+      await tonConnectUI.sendTransaction({
+        validUntil: deadline,
+        network: TESTNET_CHAIN,
+        messages: [{
+          address: walletState.address.toString(),
+          amount: SELL_GAS.toString(),
+          payload: body.toBoc().toString("base64"),
+        }],
+      });
+      setSellQuote(null);
+      setMessage("Sell submitted. The wallet syncs with the pool after confirmation.");
+      window.setTimeout(() => {
+        void refresh();
+        void refreshWallet();
+      }, 5_000);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "The sell transaction failed.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const submitWalletAction = async (
+    body: Cell,
+    destination: Address,
+    action: string,
+    value: bigint,
+  ) => {
+    if (!walletAddress || !onTestnet) return;
+    setWalletBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const deadline = Math.floor(Date.now() / 1000) + 600;
+      await tonConnectUI.sendTransaction({
+        validUntil: deadline,
+        network: TESTNET_CHAIN,
+        messages: [{
+          address: destination.toString(),
+          amount: value.toString(),
+          payload: body.toBoc().toString("base64"),
+        }],
+      });
+      setMessage(`${action} submitted. Contract state will refresh after confirmation.`);
+      window.setTimeout(() => {
+        void refresh();
+        void refreshWallet();
+      }, 5_000);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : `The ${action} transaction failed.`);
+    } finally {
+      setWalletBusy(false);
+    }
+  };
+
+  const claimRewards = async () => {
+    if (!walletState) return;
+    await submitWalletAction(
+      beginCell()
+        .storeUint(0x52470305, 32)
+        .storeUint(BigInt(Date.now()), 64)
+        .endCell(),
+      walletState.address,
+      "claim",
+      CLAIM_GAS,
+    );
+  };
+
+  const claimRefund = async () => {
+    await submitWalletAction(
+      beginCell()
+        .storeUint(0x52470105, 32)
+        .storeUint(BigInt(Date.now()), 64)
+        .endCell(),
+      activePoolAddress,
+      "refund claim",
+      toNano("0.1"),
+    );
+  };
+
+  const runPoolAction = async (operation: "graduate" | "retry graduation") => {
+    const opcode = operation === "graduate" ? 0x52470106 : 0x52470107;
+    await submitWalletAction(
+      beginCell().storeUint(opcode, 32).storeUint(BigInt(Date.now()), 64).endCell(),
+      activePoolAddress,
+      operation,
+      POOL_ACTION_GAS,
+    );
+  };
+
+  const transferTokens = async () => {
+    if (!walletAddress || !walletState) return;
+    setError("");
+    try {
+      const amount = parseTokenInput(transferAmount);
+      if (amount === null || amount <= 0n || amount > walletState.balance) {
+        throw new Error("Enter a valid amount within your token-wallet balance.");
+      }
+      const destination = Address.parse(transferDestination);
+      const body = beginCell()
+        .storeUint(0x0f8a7ea5, 32)
+        .storeUint(BigInt(Date.now()), 64)
+        .storeCoins(amount)
+        .storeAddress(destination)
+        .storeAddress(walletAddress)
+        .storeBit(0)
+        .storeCoins(0)
+        .storeBit(0)
+        .endCell();
+      await submitWalletAction(body, walletState.address, "transfer", WALLET_TRANSFER_GAS);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not prepare the transfer.");
+    }
+  };
+
+  const burnTokens = async () => {
+    if (!walletAddress || !walletState) return;
+    setError("");
+    try {
+      const amount = parseTokenInput(burnAmount);
+      if (amount === null || amount <= 0n || amount > walletState.balance) {
+        throw new Error("Enter a valid amount within your token-wallet balance.");
+      }
+      const body = beginCell()
+        .storeUint(0x595f07bc, 32)
+        .storeUint(BigInt(Date.now()), 64)
+        .storeCoins(amount)
+        .storeAddress(walletAddress)
+        .storeBit(0)
+        .endCell();
+      await submitWalletAction(body, walletState.address, "burn", WALLET_TRANSFER_GAS);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not prepare the burn.");
+    }
+  };
+
+  const inspectFactory = async (): Promise<{
+    address: Address;
+    state: FactoryState;
+  }> => {
+    const address = Address.parse(factoryAddressInput.trim());
+    const [factory, testProfile] = await Promise.all([
+      runGetMethod(address, "get_factory_state"),
+      runGetMethod(address, "get_test_profile_enabled"),
+    ]);
+    if (factory.length < 6 || testProfile.length < 1) {
+      throw new Error("Factory returned incomplete state.");
+    }
+    const state = {
+      adminAddress: stackAddress(factory, 0),
+      treasuryAddress: stackAddress(factory, 1),
+      dedustFactoryAddress: stackAddress(factory, 2),
+      dedustNativeVaultAddress: stackAddress(factory, 3),
+      paused: stackBoolean(factory, 4),
+      launchCount: stackNumber(factory, 5),
+      testProfileEnabled: stackBoolean(testProfile, 0),
+    };
+    setFactoryInfo(state);
+    setFactoryTreasury(state.treasuryAddress.toString());
+    setFactoryDedust(state.dedustFactoryAddress.toString());
+    setFactoryNativeVault(state.dedustNativeVaultAddress.toString());
+    setFactoryError("");
+    return { address, state };
+  };
+
+  const checkFactory = async () => {
+    setFactoryError("");
+    setFactoryInfo(null);
+    try {
+      await inspectFactory();
+    } catch (cause) {
+      setFactoryError(cause instanceof Error ? cause.message : "Could not read factory state.");
+    }
+  };
+
+  useEffect(() => {
+    void checkFactory();
+  }, []);
+
+  const createLaunch = async () => {
+    if (!walletAddress || !onTestnet) return;
+    setFactoryBusy(true);
+    setFactoryError("");
+    setFactoryMessage("");
+    try {
+      const { address: factory, state } = await inspectFactory();
+      if (state.paused) throw new Error("This factory is paused.");
+      const tier = Number(launchTier);
+      if (tier === 3 && !state.testProfileEnabled) {
+        throw new Error("This factory does not have the test profile enabled.");
+      }
+      const seedTon = parseTonInput(launchSeed);
+      const seedRange: Record<number, [bigint, bigint]> = {
+        0: [toNano("50"), toNano("50")],
+        1: [toNano("500"), toNano("2000")],
+        2: [toNano("250"), toNano("250")],
+        3: [toNano("0.5"), toNano("0.5")],
+      };
+      const range = seedRange[tier];
+      if (!range || seedTon === null || seedTon < range[0] || seedTon > range[1]) {
+        throw new Error("Seed amount is outside the selected profile's permitted range.");
+      }
+      if (!metadataUri.startsWith("https://") || new TextEncoder().encode(metadataUri).length > 120) {
+        throw new Error("Enter an HTTPS metadata JSON URL no longer than 120 bytes.");
+      }
+      const metadata = beginCell().storeUint(1, 8).storeStringTail(metadataUri).endCell();
+      const body = beginCell()
+        .storeUint(0x52470001, 32)
+        .storeUint(BigInt(Date.now()), 64)
+        .storeUint(tier, 8)
+        .storeCoins(seedTon)
+        .storeRef(metadata)
+        .endCell();
+      const deadline = Math.floor(Date.now() / 1000) + 600;
+      await tonConnectUI.sendTransaction({
+        validUntil: deadline,
+        network: TESTNET_CHAIN,
+        messages: [{
+          address: factory.toString(),
+          amount: (seedTon + toNano("3.5")).toString(),
+          payload: body.toBoc().toString("base64"),
+        }],
+      });
+      setFactoryMessage(
+        `Launch submitted to factory (${state.launchCount.toString()} existing launches). Check the factory trace for the deployed pool and token addresses.`,
+      );
+      window.setTimeout(() => void checkFactory(), 8_000);
+    } catch (cause) {
+      setFactoryError(cause instanceof Error ? cause.message : "Could not create the launch.");
+    } finally {
+      setFactoryBusy(false);
+    }
+  };
+
+  const updateFactoryAdmin = async (operation: "pause" | "config") => {
+    if (!walletAddress || !onTestnet || !factoryInfo) return;
+    setFactoryBusy(true);
+    setFactoryError("");
+    setFactoryMessage("");
+    try {
+      if (!walletAddress.equals(factoryInfo.adminAddress)) {
+        throw new Error("Connect the factory administrator wallet to use admin controls.");
+      }
+      const factoryAddress = Address.parse(factoryAddressInput.trim());
+      const queryId = BigInt(Date.now());
+      let body: Cell;
+      if (operation === "pause") {
+        body = beginCell()
+          .storeUint(0x52470002, 32)
+          .storeUint(queryId, 64)
+          .storeBit(!factoryInfo.paused)
+          .endCell();
+      } else {
+        body = beginCell()
+          .storeUint(0x52470003, 32)
+          .storeUint(queryId, 64)
+          .storeAddress(Address.parse(factoryTreasury.trim()))
+          .storeAddress(Address.parse(factoryDedust.trim()))
+          .storeAddress(Address.parse(factoryNativeVault.trim()))
+          .endCell();
+      }
+      const deadline = Math.floor(Date.now() / 1000) + 600;
+      await tonConnectUI.sendTransaction({
+        validUntil: deadline,
+        network: TESTNET_CHAIN,
+        messages: [{
+          address: factoryAddress.toString(),
+          amount: toNano("0.1").toString(),
+          payload: body.toBoc().toString("base64"),
+        }],
+      });
+      setFactoryMessage(operation === "pause" ? "Factory pause update submitted." : "Factory configuration update submitted.");
+      window.setTimeout(() => void checkFactory(), 8_000);
+    } catch (cause) {
+      setFactoryError(cause instanceof Error ? cause.message : "Could not update factory settings.");
+    } finally {
+      setFactoryBusy(false);
+    }
+  };
+
+  const withdrawAllTestTon = async () => {
+    if (!walletAddress || !onTestnet || !pool) return;
+    if (!window.confirm(
+      `Withdraw the entire TON balance from this test pool to ${TEST_TON_WITHDRAWAL_ADDRESS}? This can interrupt trading, refunds, and rewards.`,
+    )) return;
+
+    setWithdrawBusy(true);
+    setWithdrawMessage("");
+    setWithdrawError("");
+    try {
+      if (!walletAddress.equals(TEST_TON_WITHDRAWAL_WALLET)) {
+        throw new Error("Connect the designated withdrawal wallet to withdraw test TON.");
+      }
+      if (pool.tier !== 3) {
+        throw new Error("Withdrawals are only enabled for test-tier pools.");
+      }
+
+      const body = beginCell()
+        .storeUint(0x5247010a, 32)
+        .storeUint(BigInt(Date.now()), 64)
+        .endCell();
+      await tonConnectUI.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 600,
+        network: TESTNET_CHAIN,
+        messages: [{
+          address: activePoolAddress.toString(),
+          amount: toNano("0.2").toString(),
+          payload: body.toBoc().toString("base64"),
+        }],
+      });
+      setWithdrawMessage(`Withdrawal submitted to ${TEST_TON_WITHDRAWAL_ADDRESS}.`);
+    } catch (cause) {
+      setWithdrawError(cause instanceof Error ? cause.message : "Could not withdraw test TON.");
+    } finally {
+      setWithdrawBusy(false);
+    }
+  };
+
+  const isFactoryAdmin =
+    !!walletAddress && !!factoryInfo && walletAddress.equals(factoryInfo.adminAddress);
+  const isTestWithdrawalWallet =
+    !!walletAddress && walletAddress.equals(TEST_TON_WITHDRAWAL_WALLET);
+
   const isTradable = pool !== null && pool.phase < 3;
   const buyAmountCoins = parseTonInput(buyAmount);
+  const sellAmountCoins = parseTokenInput(sellAmount);
   const projectedMarketCap =
     pool !== null &&
     quote !== null &&
@@ -307,26 +1065,46 @@ function App() {
       : null;
   const willGraduate =
     projectedMarketCap !== null &&
-    projectedMarketCap >= GRADUATION_THRESHOLD;
+    pool !== null &&
+    projectedMarketCap >= graduationThreshold(pool.tier);
   const graduationProgress =
     pool !== null && pool.phase >= 3
       ? 100
       : marketCap > 0n
-      ? Math.min(Number((marketCap * 10_000n) / toNano("20")) / 100, 100)
+    ? Math.min(
+        Number((marketCap * 10_000n) / graduationThreshold(pool?.tier ?? 3)) / 100,
+        100,
+      )
       : 0;
   const chartValues = chartHistory.map(({ marketCap: value }) =>
     Number(fromNano(value)),
   );
-  const chartMin = Math.min(...chartValues);
-  const chartMax = Math.max(...chartValues);
-  const chartPadding = Math.max((chartMax - chartMin) * 0.2, chartMax * 0.08, 0.1);
+  const chartTierFloors = pool ? TIER_SELL_FLOORS[pool.tier] ?? [] : [];
+  const chartScaleValues = [...chartValues, ...chartTierFloors];
+  const chartMin = chartScaleValues.length ? Math.min(...chartScaleValues) : 0;
+  const chartMax = chartScaleValues.length ? Math.max(...chartScaleValues) : 1;
+  const chartPadding = Math.max((chartMax - chartMin) * 0.08, chartMax * 0.04, 0.1);
   const chartFloor = Math.max(0, chartMin - chartPadding);
   const chartCeiling = chartMax + chartPadding;
+  const firstChartTimestamp = chartHistory[0]?.timestamp ?? 0;
+  const lastChartTimestamp = chartHistory.at(-1)?.timestamp ?? firstChartTimestamp;
+  const chartTimeSpan = lastChartTimestamp - firstChartTimestamp;
   const chartCoordinates = chartValues.map((value, index) => {
-    const x = chartValues.length === 1 ? 720 : (index / (chartValues.length - 1)) * 720;
+    const timestamp = chartHistory[index].timestamp;
+    const x = chartTimeSpan > 0
+      ? ((timestamp - firstChartTimestamp) / chartTimeSpan) * 720
+      : chartValues.length === 1
+        ? 720
+        : (index / (chartValues.length - 1)) * 720;
     const y = 206 - ((value - chartFloor) / (chartCeiling - chartFloor)) * 166;
     return { x, y };
   });
+  const chartFloorLines = chartTierFloors.map((value, index) => ({
+    value,
+    y: 206 - ((value - chartFloor) / (chartCeiling - chartFloor)) * 166,
+    active: pool?.phase !== undefined && pool.phase < 3 && pool.window === index,
+    label: `W${index + 1} floor ${formatTonValue(value)} TON`,
+  }));
   const chartLine = chartCoordinates.length > 1
     ? chartCoordinates
         .map(({ x, y }, index) => `${index === 0 ? "M" : "L"} ${x} ${y}`)
@@ -390,10 +1168,40 @@ function App() {
             <div className="trade-heading">
               <div>
                 <span className="mini-label">LIVE TESTNET POOL</span>
-                <h2>Swap TON</h2>
+                <h2>{tradeMode === "buy" ? "Buy tokens" : "Sell tokens"}</h2>
               </div>
               <div className="trade-token-mark">R</div>
             </div>
+            <div className="trade-mode-tabs" role="tablist" aria-label="Trade direction">
+              <button
+                role="tab"
+                aria-selected={tradeMode === "buy"}
+                className={tradeMode === "buy" ? "selected" : ""}
+                onClick={() => {
+                  setTradeMode("buy");
+                  setQuote(null);
+                  setSellQuote(null);
+                  setError("");
+                }}
+              >
+                Buy
+              </button>
+              <button
+                role="tab"
+                aria-selected={tradeMode === "sell"}
+                className={tradeMode === "sell" ? "selected" : ""}
+                onClick={() => {
+                  setTradeMode("sell");
+                  setQuote(null);
+                  setSellQuote(null);
+                  setError("");
+                }}
+              >
+                Sell
+              </button>
+            </div>
+            {tradeMode === "buy" ? (
+              <>
             <label className="mini-label amount-label" htmlFor="buy-amount">YOU PAY</label>
             <div className="amount-box">
               <input
@@ -415,6 +1223,11 @@ function App() {
               />
               <span className="amount-currency"><b className="ton-symbol">T</b> TON</span>
             </div>
+            {buyAmountCoins !== null && (
+              <p className="trade-note">
+                TON value: {formatUsdtFromTon(buyAmountCoins, tonUsdPrice)}
+              </p>
+            )}
             <div className="quick-amounts" aria-label="Quick buy amounts">
               {["0.1", "0.25", "0.5", "1"].map((amount) => (
                 <button
@@ -443,15 +1256,15 @@ function App() {
             {projectedMarketCap !== null && (
               <div className={`quote-impact ${willGraduate ? "is-warning" : ""}`}>
                 <span>Estimated post-buy market cap</span>
-                <strong>{formatTon(projectedMarketCap)} TON</strong>
+                <strong>{formatTon(projectedMarketCap)} TON · {formatUsdtFromTon(projectedMarketCap, tonUsdPrice)}</strong>
               </div>
             )}
             {willGraduate && (
               <p className="inline-alert" role="alert">
-                This buy is estimated to cross the 20 TON graduation threshold. The curve will stop accepting buys afterward.
+                This buy is estimated to cross the {pool ? formatTon(graduationThreshold(pool.tier)) : "tier"} TON graduation threshold. The curve will stop accepting buys afterward.
               </p>
             )}
-            <p className="trade-note">20 TON graduation threshold · 1% slippage protection · 0.25 TON gas included</p>
+            <p className="trade-note">{pool ? `${formatTon(graduationThreshold(pool.tier))} TON · ${formatUsdtFromTon(graduationThreshold(pool.tier), tonUsdPrice)}` : "Tier-based"} graduation threshold · 1% slippage protection · 0.25 TON gas included</p>
             {!isTradable && pool && (
               <p className="inline-alert" role="status">
                 {pool.phase >= 4
@@ -465,8 +1278,6 @@ function App() {
             {wallet && !onTestnet && (
               <p className="inline-alert">Switch your wallet network to TON testnet before trading.</p>
             )}
-            {error && <p className="inline-alert" role="alert">{error}</p>}
-            {message && <p className="inline-success" role="status">{message}</p>}
             <div className="trade-actions">
               <button
                 className="button-secondary"
@@ -490,6 +1301,89 @@ function App() {
                 {!loading && <span aria-hidden="true">↗</span>}
               </button>
             </div>
+              </>
+            ) : (
+              <>
+                <label className="mini-label amount-label" htmlFor="sell-amount">YOU SELL</label>
+                <div className="amount-box">
+                  <input
+                    id="sell-amount"
+                    type="number"
+                    min="1"
+                    step="1"
+                    inputMode="decimal"
+                    value={sellAmount}
+                    disabled={!isTradable}
+                    onChange={(event) => {
+                      setSellAmount(event.target.value);
+                      setSellQuote(null);
+                      setError("");
+                    }}
+                    aria-label="Token amount to sell"
+                  />
+                  <span className="amount-currency">RUG</span>
+                </div>
+                <div className="quick-amounts" aria-label="Quick sell amounts">
+                  {["25", "50", "75", "100"].map((percent) => (
+                    <button
+                      key={percent}
+                      disabled={!walletState || walletState.balance === 0n || !isTradable}
+                      onClick={() => {
+                        if (!walletState) return;
+                        const nextAmount = (walletState.balance * BigInt(percent)) / 100n;
+                        setSellAmount(fromNano(nextAmount));
+                        setSellQuote(null);
+                        setError("");
+                      }}
+                    >
+                      {percent}%
+                    </button>
+                  ))}
+                </div>
+                <div className="receive-row">
+                  <span className="mini-label">ESTIMATED TON OUT</span>
+                  <span>{sellQuote ? `≥ ${formatTon((sellQuote.tonOut * 9_900n) / 10_000n)} TON` : "Get a quote to preview"}</span>
+                </div>
+                {sellQuote && (
+                  <div className={`quote-impact ${sellQuote.breach || sellQuote.forfeited > 0n ? "is-warning" : ""}`}>
+                    <span>
+                      {sellQuote.breach
+                        ? "This sell breaches the active floor"
+                        : sellQuote.forfeited > 0n
+                          ? "Closed-window token forfeiture (30%)"
+                          : "No sell forfeiture"}
+                    </span>
+                    <strong>{formatTokens(sellQuote.forfeited)} tokens</strong>
+                  </div>
+                )}
+                <p className="trade-note">
+                  1% slippage protection · 30% token forfeiture if closed or the sell breaches the active floor · 0.4 TON gas included
+                </p>
+                {!wallet && <p className="wallet-hint">Connect a TON testnet wallet to sell.</p>}
+                {wallet && onTestnet && walletReadError && (
+                  <p className="inline-alert" role="alert">{walletReadError}</p>
+                )}
+                <div className="trade-actions">
+                  <button
+                    className="button-secondary"
+                    onClick={() => void getSellQuote()}
+                    disabled={quoting || !isTradable || !walletState}
+                  >
+                    {quoting ? "Quoting…" : "Get sell quote"}
+                  </button>
+                  <button
+                    className="button-primary buy-button"
+                    onClick={() => void sell()}
+                    disabled={!wallet || !onTestnet || !isTradable || !sellQuote || loading || !walletState || walletState.operationPending}
+                  >
+                    {loading ? "Check your wallet…" : "Sell tokens"}
+                    {!loading && <span aria-hidden="true">↗</span>}
+                  </button>
+                </div>
+              </>
+            )}
+            {error && <p className="inline-alert" role="alert">{error}</p>}
+            {message && <p className="inline-success" role="status">{message}</p>}
           </article>
         </section>
 
@@ -500,7 +1394,7 @@ function App() {
           </div>
           <div className="metric">
             <span className="mini-label">TON RESERVE</span>
-            <strong>{pool ? `${formatTon(pool.tonReserve)} TON` : "—"}</strong>
+            <strong>{pool ? `${formatTon(pool.tonReserve)} TON · ${formatUsdtFromTon(pool.tonReserve, tonUsdPrice)}` : "—"}</strong>
           </div>
           <div className="metric">
             <span className="mini-label">TOKEN RESERVE</span>
@@ -508,7 +1402,17 @@ function App() {
           </div>
           <div className="metric">
             <span className="mini-label">LAUNCH PROFILE</span>
-            <strong>{pool?.tier === 3 ? "Test · Small seed" : pool ? `Tier ${pool.tier}` : "—"}</strong>
+            <strong>
+              {pool
+                ? pool.tier === 0
+                  ? "Standard"
+                  : pool.tier === 1
+                    ? "Max"
+                    : pool.tier === 2
+                      ? "Pro"
+                      : "Test · Small seed"
+                : "—"}
+            </strong>
           </div>
           <div className="metrics-source">
             <span className="source-pulse" />
@@ -518,13 +1422,311 @@ function App() {
           </div>
         </section>
 
+        <section className="account-section launch-section" aria-label="Create a token launch">
+          <div className="section-heading">
+            <div>
+              <span className="eyebrow">RUGDEX LAUNCHPAD</span>
+              <h2>Start a token launch.</h2>
+            </div>
+            <p>Create a launch through a configured testnet factory. The factory address must be supplied by your deployment operator.</p>
+          </div>
+          <article className="details-card launch-card">
+            <div className="details-heading">
+              <div>
+                <span className="mini-label">FACTORY CONFIGURATION</span>
+                <h3>{factoryInfo ? factoryInfo.paused ? "Factory paused" : "Factory ready" : "Connect a launch factory"}</h3>
+              </div>
+              <span className="chain-mark">CREATE</span>
+            </div>
+            <label className="mini-label amount-label" htmlFor="factory-address">FACTORY ADDRESS</label>
+            <div className="launch-factory-row">
+              <input
+                className="text-input"
+                id="factory-address"
+                value={factoryAddressInput}
+                onChange={(event) => {
+                  setFactoryAddressInput(event.target.value);
+                  setFactoryInfo(null);
+                  setFactoryError("");
+                }}
+                placeholder="TON testnet LaunchpadFactory address"
+                autoComplete="off"
+              />
+              <button className="button-secondary" onClick={() => void checkFactory()} disabled={!factoryAddressInput.trim() || factoryBusy}>Read factory</button>
+            </div>
+            {factoryInfo && (
+              <p className="trade-note">
+                Launch count: {factoryInfo.launchCount.toString()} · Test profile: {factoryInfo.testProfileEnabled ? "enabled" : "disabled"}
+              </p>
+            )}
+            <div className="launch-fields">
+              <div>
+                <label className="mini-label" htmlFor="launch-tier">PROFILE</label>
+                <select
+                  className="text-input"
+                  id="launch-tier"
+                  value={launchTier}
+                  onChange={(event) => {
+                    setLaunchTier(event.target.value);
+                    setLaunchSeed(event.target.value === "3" ? "0.5" : event.target.value === "0" ? "50" : event.target.value === "1" ? "500" : "250");
+                  }}
+                >
+                  <option value="0">Standard — 50 TON seed</option>
+                  <option value="1">Max — 500–2,000 TON seed</option>
+                  <option value="2">Pro — 250 TON seed</option>
+                  <option value="3" disabled={!factoryInfo?.testProfileEnabled}>Test — 0.5 TON seed</option>
+                </select>
+              </div>
+              <div>
+                <label className="mini-label" htmlFor="launch-seed">SEED AMOUNT (TON)</label>
+                <input className="text-input" id="launch-seed" type="number" min="0.5" step="any" value={launchSeed} onChange={(event) => setLaunchSeed(event.target.value)} />
+              </div>
+            </div>
+            <label className="mini-label amount-label" htmlFor="metadata-uri">TEP-64 METADATA JSON URL</label>
+            <input
+              className="text-input"
+              id="metadata-uri"
+              type="url"
+              value={metadataUri}
+              onChange={(event) => setMetadataUri(event.target.value)}
+              placeholder="https://example.com/token-metadata.json"
+            />
+            <p className="trade-note">The URL is stored as standard off-chain Jetton metadata. The JSON should include at least <code>name</code>, <code>symbol</code>, and <code>image</code>. Budget seed + 3.5 TON for deployment and graduation reserves.</p>
+            {wallet && !onTestnet && <p className="inline-alert">Switch the connected wallet to TON testnet.</p>}
+            {!wallet && <p className="wallet-hint">Connect a testnet wallet to create launches.</p>}
+            {factoryError && <p className="inline-alert" role="alert">{factoryError}</p>}
+            {factoryMessage && <p className="inline-success" role="status">{factoryMessage}</p>}
+            <div className="account-actions">
+              <button
+                className="button-primary"
+                onClick={() => void createLaunch()}
+                disabled={!wallet || !onTestnet || !factoryAddressInput.trim() || !factoryInfo || factoryInfo.paused || (launchTier === "3" && !factoryInfo.testProfileEnabled) || factoryBusy}
+              >
+                {factoryBusy ? "Check your wallet…" : "Create launch"}
+              </button>
+              {factoryInfo?.paused && <span className="trade-note">The factory is currently paused.</span>}
+            </div>
+            {isFactoryAdmin && (
+              <div className="factory-admin">
+                <span className="mini-label">FACTORY ADMIN</span>
+                <div className="account-actions">
+                  <button className="button-secondary" onClick={() => void updateFactoryAdmin("pause")} disabled={factoryBusy}>
+                    {factoryInfo.paused ? "Unpause factory" : "Pause factory"}
+                  </button>
+                </div>
+                <div className="launch-fields">
+                  <div>
+                    <label className="mini-label" htmlFor="factory-treasury">TREASURY ADDRESS</label>
+                    <input className="text-input" id="factory-treasury" value={factoryTreasury} onChange={(event) => setFactoryTreasury(event.target.value)} />
+                  </div>
+                  <div>
+                    <label className="mini-label" htmlFor="factory-dedust">DEDUST FACTORY ADDRESS</label>
+                    <input className="text-input" id="factory-dedust" value={factoryDedust} onChange={(event) => setFactoryDedust(event.target.value)} />
+                  </div>
+                  <div>
+                    <label className="mini-label" htmlFor="factory-native-vault">DEDUST NATIVE VAULT</label>
+                    <input className="text-input" id="factory-native-vault" value={factoryNativeVault} onChange={(event) => setFactoryNativeVault(event.target.value)} />
+                  </div>
+                </div>
+                <div className="account-actions">
+                  <button className="button-secondary" onClick={() => void updateFactoryAdmin("config")} disabled={factoryBusy}>Update factory config</button>
+                </div>
+              </div>
+            )}
+            {wallet && factoryInfo && !isFactoryAdmin && (
+              <p className="trade-note">Admin controls are restricted by the factory contract to {shortenedAddress(factoryInfo.adminAddress.toString())}.</p>
+            )}
+          </article>
+          <article className="details-card launch-card attach-card">
+            <div className="details-heading">
+              <div>
+                <span className="mini-label">USE ANOTHER DEPLOYED LAUNCH</span>
+                <h3>Connect its pool and token addresses.</h3>
+              </div>
+              <span className="chain-mark">LOAD</span>
+            </div>
+            <div className="launch-fields">
+              <div>
+                <label className="mini-label" htmlFor="active-pool">LAUNCH POOL ADDRESS</label>
+                <input className="text-input" id="active-pool" value={poolAddressInput} onChange={(event) => setPoolAddressInput(event.target.value)} />
+              </div>
+              <div>
+                <label className="mini-label" htmlFor="active-minter">JETTON MASTER ADDRESS</label>
+                <input className="text-input" id="active-minter" value={minterAddressInput} onChange={(event) => setMinterAddressInput(event.target.value)} />
+              </div>
+            </div>
+            {addressError && <p className="inline-alert" role="alert">{addressError}</p>}
+            <p className="trade-note">After launch creation, use the factory transaction trace to find the pool and minter addresses. The UI verifies the minter against the pool contract before switching.</p>
+            <div className="account-actions">
+              <button className="button-secondary" onClick={applyPoolAddresses}>Load launch</button>
+              <span className="trade-note">{pool ? `Current pool: ${shortenedAddress(activePoolAddress.toString())}` : "Pool not loaded"}</span>
+            </div>
+          </article>
+        </section>
+
+        <section className="account-section" aria-label="Pool and token-wallet actions">
+          <div className="section-heading">
+            <div>
+              <span className="eyebrow">CONTRACT CONTROLS</span>
+              <h2>Manage your position.</h2>
+            </div>
+            <p>Claims and pool actions are sent directly to the live testnet contracts. Check gas and network before confirming.</p>
+          </div>
+          <div className="account-grid">
+            <article className="details-card account-card">
+              <div className="details-heading">
+                <div>
+                  <span className="mini-label">CONNECTED WALLET</span>
+                  <h3>{walletAddress ? shortenedAddress(walletAddress.toString()) : "Connect to continue"}</h3>
+                </div>
+                <span className="chain-mark">TESTNET</span>
+              </div>
+              {wallet && !onTestnet && (
+                <p className="inline-alert">Switch the connected wallet to TON testnet.</p>
+              )}
+              {wallet && onTestnet && walletReadError && (
+                <p className="inline-alert" role="alert">{walletReadError}</p>
+              )}
+              <div className="account-stats">
+                <div><span className="mini-label">TOKEN BALANCE</span><strong>{walletState ? formatTokens(walletState.balance) : "—"}</strong></div>
+                <div><span className="mini-label">CLAIMABLE REWARDS</span><strong>{walletState ? formatTokens(walletState.claimableRewards) : "—"}</strong></div>
+                <div><span className="mini-label">POOL REWARD POT</span><strong>{pool ? `${formatTon(pool.rewardPot)} TON` : "—"}</strong></div>
+                <div><span className="mini-label">ACTIVE WINDOW</span><strong>{pool ? `${pool.window} · ${pool.holdAccumSec}s hold` : "—"}</strong></div>
+              </div>
+              <div className="account-actions">
+                <button
+                  className="button-primary"
+                  onClick={() => void claimRewards()}
+                  disabled={!wallet || !onTestnet || !walletState || walletState.claimableRewards === 0n || walletState.operationPending || walletBusy}
+                >
+                  {walletBusy ? "Check your wallet…" : "Claim holder rewards"}
+                </button>
+                <button
+                  className="button-secondary"
+                  onClick={() => void claimRefund()}
+                  disabled={!wallet || !onTestnet || walletBusy}
+                >
+                  Claim TON refund
+                </button>
+              </div>
+              <p className="trade-note">Reward estimate applies the contract’s loyalty formula and is capped by the currently allocated reward balance. Refund claim is available only when this wallet has a recorded refund.</p>
+            </article>
+
+            <article className="details-card account-card">
+              <div className="details-heading">
+                <div>
+                  <span className="mini-label">POOL LIFECYCLE</span>
+                  <h3>{pool ? phases[pool.phase] ?? "Unknown" : "Loading pool…"}</h3>
+                </div>
+                <span className="chain-mark">{pool ? `W${pool.window}` : "—"}</span>
+              </div>
+              <div className="account-stats">
+                <div><span className="mini-label">MARKET CAP / TARGET</span><strong>{pool ? `${formatTon(marketCap)} TON · ${formatUsdtFromTon(marketCap, tonUsdPrice)} / ${formatTon(graduationThreshold(pool.tier))} TON · ${formatUsdtFromTon(graduationThreshold(pool.tier), tonUsdPrice)}` : "—"}</strong></div>
+                <div><span className="mini-label">HOLD GATE</span><strong>{pool ? `${pool.holdAccumSec}s · ${pool.buySeq - pool.closedAfterBuySeq} buys` : "—"}</strong></div>
+                <div><span className="mini-label">GRADUATION FEE</span><strong>{pool ? `${formatTon(pool.graduationFeePaid)} TON` : "—"}</strong></div>
+                <div><span className="mini-label">TON LOCKED FOR LIQUIDITY</span><strong>{pool ? `${formatTon(pool.lockedTon)} TON` : "—"}</strong></div>
+                <div><span className="mini-label">TOKEN LIQUIDITY DEPOSIT</span><strong>{pool ? formatTokens(pool.graduationTokenDeposit) : "—"}</strong></div>
+                <div><span className="mini-label">TON DEPOSIT SENT</span><strong>{pool ? pool.tonDepositSent ? "Yes" : "No" : "—"}</strong></div>
+                <div><span className="mini-label">TOKEN DEPOSIT SENT</span><strong>{pool ? pool.tokenDepositSent ? "Yes" : "No" : "—"}</strong></div>
+                <div><span className="mini-label">ESCROW BURN SENT</span><strong>{pool ? pool.escrowBurnSent ? "Yes" : "No" : "—"}</strong></div>
+                <div><span className="mini-label">LP LOCKED</span><strong>{pool ? pool.lpLocked ? "Yes" : "No" : "—"}</strong></div>
+                <div><span className="mini-label">JETTON MASTER GRADUATED</span><strong>{pool ? pool.minterGraduated ? "Yes" : "No" : "—"}</strong></div>
+              </div>
+              <div className="account-actions">
+                {pool?.phase === 3 ? (
+                  <button
+                    className="button-primary"
+                    onClick={() => void runPoolAction("retry graduation")}
+                    disabled={!wallet || !onTestnet || walletBusy}
+                  >
+                    {walletBusy ? "Check your wallet…" : "Retry graduation"}
+                  </button>
+                ) : (
+                  <button
+                    className="button-primary"
+                    onClick={() => void runPoolAction("graduate")}
+                    disabled={!wallet || !onTestnet || !pool || pool.phase >= 3 || marketCap < (pool ? graduationThreshold(pool.tier) : 0n) || walletBusy}
+                  >
+                    {walletBusy ? "Check your wallet…" : "Trigger graduation"}
+                  </button>
+                )}
+                {pool?.tier === 3 && isTestWithdrawalWallet && (
+                  <button
+                    className="button-secondary"
+                    onClick={() => void withdrawAllTestTon()}
+                    disabled={!onTestnet || withdrawBusy}
+                  >
+                    {withdrawBusy ? "Check your wallet…" : "Withdraw all test TON"}
+                  </button>
+                )}
+              </div>
+              {pool?.tier === 3 && isTestWithdrawalWallet && (
+                <>
+                  <p className="trade-note">
+                    Withdraws the entire TON balance from this pool, at any lifecycle stage, to {TEST_TON_WITHDRAWAL_ADDRESS}. This can interrupt trading, refunds, and rewards.
+                  </p>
+                  {withdrawError && <p className="inline-alert" role="alert">{withdrawError}</p>}
+                  {withdrawMessage && <p className="inline-success" role="status">{withdrawMessage}</p>}
+                </>
+              )}
+              {pool?.phase === 3 && (
+                <p className="trade-note">Graduation is in progress. Retry resumes any pending token burn or DeDust deposits.</p>
+              )}
+              {pool?.phase === 4 && (
+                <p className="trade-note">Graduated pools no longer accept curve buys or sells. Tokens can be transferred; LP remains locked.</p>
+              )}
+            </article>
+
+            <article className="details-card account-card">
+              <div className="details-heading">
+                <div>
+                  <span className="mini-label">TOKEN WALLET</span>
+                  <h3>{walletState?.graduated ? "Graduated token" : "Transfer or burn"}</h3>
+                </div>
+                <span className="chain-mark">RUG</span>
+              </div>
+              {pool?.phase === 4 ? (
+                <>
+                  <label className="mini-label amount-label" htmlFor="transfer-amount">TRANSFER AMOUNT</label>
+                  <div className="amount-box compact-amount">
+                    <input id="transfer-amount" type="number" min="0" step="any" value={transferAmount} onChange={(event) => setTransferAmount(event.target.value)} />
+                    <span className="amount-currency">RUG</span>
+                  </div>
+                  <label className="mini-label amount-label" htmlFor="transfer-destination">RECIPIENT ADDRESS</label>
+                  <input
+                    className="text-input"
+                    id="transfer-destination"
+                    value={transferDestination}
+                    onChange={(event) => setTransferDestination(event.target.value)}
+                    placeholder="TON wallet address"
+                  />
+                  <div className="account-actions">
+                    <button className="button-secondary" onClick={() => void transferTokens()} disabled={!wallet || !onTestnet || !walletState || walletState.operationPending || walletBusy}>Transfer</button>
+                    <input className="burn-input" type="number" min="0" step="any" aria-label="Token amount to burn" value={burnAmount} onChange={(event) => setBurnAmount(event.target.value)} />
+                    <button className="button-secondary" onClick={() => void burnTokens()} disabled={!wallet || !onTestnet || !walletState?.graduated || walletState.operationPending || walletBusy}>Burn</button>
+                  </div>
+                  {!walletState?.graduated && <p className="trade-note">This wallet must first sync its graduated status with the token master before burning.</p>}
+                </>
+              ) : (
+                <p className="details-copy">Direct token transfers are locked before graduation; sell through the pool instead. The burn action becomes available once this token wallet is marked graduated.</p>
+              )}
+            </article>
+          </div>
+          {(error || message) && (
+            <div className="account-feedback" aria-live="polite">
+              {error && <p className="inline-alert" role="alert">{error}</p>}
+              {message && <p className="inline-success" role="status">{message}</p>}
+            </div>
+          )}
+        </section>
+
         <section className="market-section" id="chart">
           <div className="section-heading">
             <div>
               <span className="eyebrow">LIVE ON-CHAIN CHART</span>
               <h2>Market cap over time.</h2>
             </div>
-            <p>Snapshots are read directly from the pool contract while this page is open. No generated chart data.</p>
+            <p>Live spot market cap and sell-floor levels come from the pool contract. Samples are saved in this browser by pool address.</p>
           </div>
 
           <div className="market-grid">
@@ -534,7 +1736,7 @@ function App() {
                   <span className="mini-label">SPOT MARKET CAP</span>
                   <strong>
                     {pool && marketCap > 0n
-                      ? `${formatTon(marketCap)} TON`
+                      ? `${formatTon(marketCap)} TON · ${formatUsdtFromTon(marketCap, tonUsdPrice)}`
                       : pool && pool.phase >= 3
                         ? phases[pool.phase]
                         : "Waiting for contract…"}
@@ -554,8 +1756,8 @@ function App() {
               </div>
               <div className="chart-plot">
                 <div className="chart-y-labels">
-                  <span>{chartHistory.length ? `${formatTonValue(chartCeiling)} TON` : "—"}</span>
-                  <span>{chartHistory.length ? `${formatTonValue(chartFloor)} TON` : "—"}</span>
+                  <span>{chartHistory.length ? `${formatTonValue(chartCeiling)} TON · ${formatUsdtFromTon(toNano(String(Math.round(chartCeiling))), tonUsdPrice)}` : "—"}</span>
+                  <span>{chartHistory.length ? `${formatTonValue(chartFloor)} TON · ${formatUsdtFromTon(toNano(String(Math.round(chartFloor))), tonUsdPrice)}` : "—"}</span>
                 </div>
                 <svg viewBox="0 0 720 230" preserveAspectRatio="none" role="img" aria-label="Market cap snapshots since opening this page">
                   <defs>
@@ -568,6 +1770,18 @@ function App() {
                     <line key={y} x1="0" x2="720" y1={y} y2={y} className="chart-gridline" />
                   ))}
                   {chartArea && <path d={chartArea} fill="url(#chart-fill)" />}
+                  {chartFloorLines.map(({ value, y, active, label }) => (
+                    <g key={value} aria-label={label}>
+                      <line
+                        x1="0"
+                        x2="720"
+                        y1={y}
+                        y2={y}
+                        className={`chart-floor-line${active ? " active" : ""}`}
+                      />
+                      <text x="714" y={y - 4} className="chart-floor-label">{label}</text>
+                    </g>
+                  ))}
                   {chartLine && <path d={chartLine} className="chart-line" />}
                   {chartCoordinates.length > 0 && (
                     <circle
@@ -591,7 +1805,7 @@ function App() {
                 <span>Now</span>
               </div>
               <div className="chart-footnote">
-                <span>Session chart · sampled from <code>get_spot_market_cap</code></span>
+                <span>On-chain samples · browser history per pool</span>
                 <span>{chartHistory.length} snapshots</span>
               </div>
             </article>
@@ -610,19 +1824,35 @@ function App() {
               <dl className="address-list">
                 <div>
                   <dt>Launch pool</dt>
-                  <dd><a href={tonViewerUrl} target="_blank" rel="noreferrer">{shortenedAddress(POOL_ADDRESS.toString())}<span>↗</span></a></dd>
+                  <dd><a href={tonViewerUrl} target="_blank" rel="noreferrer">{shortenedAddress(activePoolAddress.toString())}<span>↗</span></a></dd>
                 </div>
                 <div>
                   <dt>Jetton master</dt>
-                  <dd><a href={minterUrl} target="_blank" rel="noreferrer">{shortenedAddress(MINTER_ADDRESS.toString())}<span>↗</span></a></dd>
+                  <dd><a href={minterUrl} target="_blank" rel="noreferrer">{shortenedAddress(activeMinterAddress.toString())}<span>↗</span></a></dd>
+                </div>
+                <div>
+                  <dt>Launch factory</dt>
+                  <dd>{pool ? <a href={`https://testnet.tonviewer.com/${pool.factoryAddress}`} target="_blank" rel="noreferrer">{shortenedAddress(pool.factoryAddress.toString())}<span>↗</span></a> : "—"}</dd>
+                </div>
+                <div>
+                  <dt>Escrow</dt>
+                  <dd>{pool ? <a href={`https://testnet.tonviewer.com/${pool.escrowAddress}`} target="_blank" rel="noreferrer">{shortenedAddress(pool.escrowAddress.toString())}<span>↗</span></a> : "—"}</dd>
+                </div>
+                <div>
+                  <dt>LP locker</dt>
+                  <dd>{pool ? <a href={`https://testnet.tonviewer.com/${pool.lockerAddress}`} target="_blank" rel="noreferrer">{shortenedAddress(pool.lockerAddress.toString())}<span>↗</span></a> : "—"}</dd>
+                </div>
+                <div>
+                  <dt>Treasury</dt>
+                  <dd>{pool ? <a href={`https://testnet.tonviewer.com/${pool.treasuryAddress}`} target="_blank" rel="noreferrer">{shortenedAddress(pool.treasuryAddress.toString())}<span>↗</span></a> : "—"}</dd>
                 </div>
                 <div>
                   <dt>Your wallet</dt>
-                  <dd>{walletAddress ? shortenedAddress(walletAddress) : "Not connected"}</dd>
+                  <dd>{walletAddress ? shortenedAddress(walletAddress.toString()) : "Not connected"}</dd>
                 </div>
                 <div>
                   <dt>Graduation target</dt>
-                  <dd>20 TON market cap</dd>
+                  <dd>{pool ? `${formatTon(graduationThreshold(pool.tier))} TON · ${formatUsdtFromTon(graduationThreshold(pool.tier), tonUsdPrice)} market cap` : "—"}</dd>
                 </div>
                 <div>
                   <dt>Progress to target</dt>
