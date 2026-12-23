@@ -267,6 +267,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   font: 25px var(--mono);
   letter-spacing: -.07em;
 }
+.output-amount output {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  color: #f0f5ef;
+  font: 25px var(--mono);
+  letter-spacing: -.07em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .amount-box input:focus-visible { outline: none; }
 .amount-box input::-webkit-inner-spin-button, .amount-box input::-webkit-outer-spin-button { margin: 0; -webkit-appearance: none; }
 .amount-box input[type=number] { -moz-appearance: textfield; }

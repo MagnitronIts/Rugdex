@@ -1468,7 +1468,9 @@ function App() {
           <article className="trade-card hero-trade-card" id="trade">
             <div className="trade-heading">
               <div>
-                <span className="mini-label">{selectedTokenLabel} · TESTNET</span>
+                <span className="mini-label">
+                  {tradeMode === "sell" ? `${selectedTokenLabel} → TON` : `${selectedTokenLabel} · TESTNET`}
+                </span>
                 <h2>{tradeMode === "buy" ? "Buy tokens" : "Sell tokens"}</h2>
               </div>
               <div className="trade-token-mark">T</div>
@@ -1672,17 +1674,18 @@ function App() {
                     </button>
                   ))}
                 </div>
-                <div className="receive-row">
-                  <span className="mini-label">ESTIMATED TON OUT</span>
-                  <span>
+                <label className="mini-label amount-label" htmlFor="sell-estimate">YOU RECEIVE · ESTIMATE</label>
+                <div className="amount-box output-amount">
+                  <output id="sell-estimate" aria-live="polite">
                     {sellQuote
-                      ? `≥ ${formatTon((sellQuote.tonOut * 9_900n) / 10_000n)} TON`
+                      ? formatTon(sellQuote.tonOut)
                       : sellQuoteError
-                        ? "Estimate unavailable"
+                        ? "Unavailable"
                         : sellAmountCoins !== null && sellAmountCoins >= toNano("1")
-                          ? "Updating estimate…"
-                          : "Enter at least 1 token"}
-                  </span>
+                          ? "Updating…"
+                          : "—"}
+                  </output>
+                  <span className="amount-currency"><b className="ton-symbol">T</b> TON</span>
                 </div>
                 <div className={`quote-impact${sellQuote && sellQuote.forfeited > 0n ? " is-warning" : ""}`}>
                   <span>
