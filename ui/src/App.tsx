@@ -1149,6 +1149,7 @@ function App() {
           address: factoryAddress.toString(),
           amount: toNano("0.3").toString(),
           stateInit: stateInitBoc,
+          payload: beginCell().storeUint(0xd372158c, 32).endCell().toBoc().toString("base64"),
         }],
       });
 
