@@ -188,6 +188,32 @@ fun evaluateGate(
     }
 
     val mc = calcSpotMarketCap(market.tonReserve, market.tokenReserve);
+    // Ratchet every profile's active sell floor as market cap clears the next
+    // floor milestone. After an open window advances, the pool closes until
+    // the next open threshold is held, and later sells use the higher floor.
+    var ratcheted = false;
+    if (storage.windowIdx < tier.windowCount) {
+        if (
+            tier.windowCount > 2 && storage.windowIdx < 2 &&
+            mc > tier.windowFloor(2)
+        ) {
+            storage.windowIdx = 2;
+            ratcheted = true;
+        } else if (
+            tier.windowCount > 1 && storage.windowIdx == 0 &&
+            mc > tier.windowFloor(1)
+        ) {
+            storage.windowIdx = 1;
+            ratcheted = true;
+        }
+    }
+    if (ratcheted && storage.phase == PHASE_OPEN) {
+        storage.phase = PHASE_CLOSED;
+        market.holdAccumSec = 0;
+        market.lastAboveAt = isBuy && mc > tier.windowOpen(storage.windowIdx) ? now : 0;
+        market.closedAfterBuySeq = market.buySeq;
+    }
+
     if (storage.phase == PHASE_OPEN && storage.windowIdx < tier.windowCount) {
         var level = windowCloseLevel(tier, storage.windowIdx);
         if (storage.tierId == TIER_TEST) {

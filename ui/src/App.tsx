@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Buffer } from "buffer";
-import { Address, beginCell, Cell, fromNano, toNano } from "@ton/core";
+import {
+  Address,
+  beginCell,
+  Cell,
+  contractAddress,
+  fromNano,
+  storeStateInit,
+  toNano,
+} from "@ton/core";
 import {
   TonConnectButton,
   useTonConnectUI,
@@ -626,11 +634,19 @@ function App() {
   const [transferDestination, setTransferDestination] = useState("");
   const [transferAmount, setTransferAmount] = useState("1");
   const [burnAmount, setBurnAmount] = useState("1");
-  const [factoryAddressInput, setFactoryAddressInput] = useState(FACTORY_ADDRESS.toString());
+  const [factoryAddressInput, setFactoryAddressInput] = useState(() => {
+    const savedAddress = window.localStorage.getItem("rugdex.factoryAddress");
+    try {
+      return savedAddress ? Address.parse(savedAddress).toString() : FACTORY_ADDRESS.toString();
+    } catch {
+      return FACTORY_ADDRESS.toString();
+    }
+  });
   const [factoryInfo, setFactoryInfo] = useState<FactoryState | null>(null);
   const [factoryError, setFactoryError] = useState("");
   const [factoryMessage, setFactoryMessage] = useState("");
   const [factoryBusy, setFactoryBusy] = useState(false);
+  const [deployFactoryBusy, setDeployFactoryBusy] = useState(false);
   const [withdrawBusy, setWithdrawBusy] = useState(false);
   const [withdrawMessage, setWithdrawMessage] = useState("");
   const [withdrawError, setWithdrawError] = useState("");
@@ -1059,6 +1075,7 @@ function App() {
   }> => {
     const address = Address.parse(factoryAddressInput.trim());
     const state = await readFactoryState(address);
+    window.localStorage.setItem("rugdex.factoryAddress", address.toString());
     setFactoryInfo(state);
     setFactoryTreasury(state.treasuryAddress.toString());
     setFactoryDedust(state.dedustFactoryAddress.toString());
@@ -1074,6 +1091,96 @@ function App() {
       await inspectFactory();
     } catch (cause) {
       setFactoryError(cause instanceof Error ? cause.message : "Could not read factory state.");
+    }
+  };
+
+  const deployUpdatedFactory = async () => {
+    if (!walletAddress || !onTestnet || deployFactoryBusy) return;
+    setDeployFactoryBusy(true);
+    setFactoryError("");
+    setFactoryMessage("");
+    try {
+      const existingFactory = await readFactoryState(FACTORY_ADDRESS);
+      const response = await fetch(
+        `${import.meta.env.BASE_URL}deploy/testnet-contract-code.json`,
+      );
+      if (!response.ok) throw new Error("Could not load the updated contract code.");
+      const artifacts = (await response.json()) as Record<string, unknown>;
+      const readCode = (key: string): Cell => {
+        const encoded = artifacts[key];
+        if (typeof encoded !== "string") {
+          throw new Error(`Deployment artifact ${key} is missing.`);
+        }
+        const cells = Cell.fromBoc(Buffer.from(encoded, "base64"));
+        if (cells.length !== 1) throw new Error(`Deployment artifact ${key} is invalid.`);
+        return cells[0];
+      };
+
+      const config = beginCell()
+        .storeAddress(walletAddress)
+        .storeAddress(existingFactory.dedustFactoryAddress)
+        .storeAddress(existingFactory.dedustNativeVaultAddress)
+        .endCell();
+      const dedustCodes = beginCell()
+        .storeRef(readCode("dedustJettonVault"))
+        .storeRef(readCode("dedustPool"))
+        .storeRef(readCode("dedustLpWallet"))
+        .endCell();
+      const data = beginCell()
+        .storeAddress(walletAddress)
+        .storeBit(false)
+        .storeUint(0, 64)
+        .storeRef(config)
+        .storeRef(dedustCodes)
+        .storeBit(true)
+        .endCell();
+      const stateInit = { code: readCode("launchpadFactory"), data };
+      const factoryAddress = contractAddress(0, stateInit);
+      const stateInitBoc = beginCell()
+        .store(storeStateInit(stateInit))
+        .endCell()
+        .toBoc()
+        .toString("base64");
+
+      await tonConnectUI.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 600,
+        network: TESTNET_CHAIN,
+        messages: [{
+          address: factoryAddress.toString(),
+          amount: toNano("0.3").toString(),
+          stateInit: stateInitBoc,
+        }],
+      });
+
+      setFactoryAddressInput(factoryAddress.toString());
+      window.localStorage.setItem("rugdex.factoryAddress", factoryAddress.toString());
+      setFactoryMessage(
+        `Deployment submitted. Checking new factory ${factoryAddress.toString()}…`,
+      );
+      for (let attempt = 0; attempt < 15; attempt += 1) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 2_000));
+        try {
+          const state = await readFactoryState(factoryAddress);
+          setFactoryInfo(state);
+          setFactoryTreasury(state.treasuryAddress.toString());
+          setFactoryDedust(state.dedustFactoryAddress.toString());
+          setFactoryNativeVault(state.dedustNativeVaultAddress.toString());
+          setFactoryMessage("Updated factory deployed. This wallet is its admin and treasury.");
+          return;
+        } catch {
+          // Wait for testnet confirmation before offering the new factory for launches.
+        }
+      }
+      setFactoryInfo(null);
+      setFactoryMessage(
+        `Transaction submitted. If TonConnect approved it, read factory again at ${factoryAddress.toString()}.`,
+      );
+    } catch (cause) {
+      setFactoryError(
+        cause instanceof Error ? cause.message : "Could not deploy the updated factory.",
+      );
+    } finally {
+      setDeployFactoryBusy(false);
     }
   };
 
@@ -1835,6 +1942,18 @@ function App() {
                 Launch count: {factoryInfo.launchCount.toString()} · Test profile: {factoryInfo.testProfileEnabled ? "enabled" : "disabled"}
               </p>
             )}
+            <div className="factory-deploy-action">
+              <button
+                className="button-secondary"
+                onClick={() => void deployUpdatedFactory()}
+                disabled={!wallet || !onTestnet || deployFactoryBusy || factoryBusy}
+              >
+                {deployFactoryBusy ? "Deploying updated factory…" : "Deploy updated testnet factory"}
+              </button>
+              <p className="trade-note">
+                TonConnect will ask this testnet wallet to deploy the updated contract with 0.3 TON. The connected wallet becomes the new factory admin and treasury.
+              </p>
+            </div>
             <div className="launch-fields">
               <div>
                 <label className="mini-label" htmlFor="launch-tier">PROFILE</label>
