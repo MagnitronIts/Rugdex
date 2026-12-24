@@ -127,6 +127,8 @@ type LaunchedToken = {
   nonce: bigint;
   poolAddress: Address;
   minterAddress: Address;
+  name: string;
+  symbol: string;
 };
 
 type ActiveLaunch = LaunchAddresses & {
@@ -326,6 +328,35 @@ async function readFactoryState(address: Address): Promise<FactoryState> {
   };
 }
 
+async function readTokenDisplayMetadata(
+  minterAddress: Address,
+  nonce: bigint,
+): Promise<{ name: string; symbol: string }> {
+  const fallback = { name: `Launch #${nonce + 1n}`, symbol: "" };
+  try {
+    const jettonData = await runGetMethod(minterAddress, "get_jetton_data");
+    const content = jettonData[3];
+    if (!(content instanceof Cell)) return fallback;
+    const slice = content.beginParse();
+    if (Number(slice.loadUint(8)) !== 1) return fallback;
+    const uri = slice.loadStringTail().trim();
+    if (!uri || new URL(uri).protocol !== "https:") return fallback;
+    const response = await fetch(uri);
+    if (!response.ok) return fallback;
+    const metadata: unknown = await response.json();
+    if (typeof metadata !== "object" || metadata === null) return fallback;
+    const values = metadata as Record<string, unknown>;
+    return {
+      name: typeof values.name === "string" && values.name.trim()
+        ? values.name.trim()
+        : fallback.name,
+      symbol: typeof values.symbol === "string" ? values.symbol.trim() : "",
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 async function readLaunchAddresses(
   factoryAddress: Address,
   nonce: bigint,
@@ -374,10 +405,13 @@ async function readLaunchedTokens(factoryAddress: Address): Promise<LaunchedToke
           if (!deployedFactory.equals(factoryAddress)) {
             throw new Error(`Launch ${nonce + 1n} does not belong to this factory.`);
           }
+          const minterAddress = stackAddress(addresses, 1);
+          const metadata = await readTokenDisplayMetadata(minterAddress, nonce);
           return {
             nonce,
             poolAddress,
-            minterAddress: stackAddress(addresses, 1),
+            minterAddress,
+            ...metadata,
           };
         },
       ),
@@ -806,11 +840,18 @@ function App() {
     const refreshLaunchedTokens = async () => {
       try {
         const tokenLists = await Promise.all(
-          TOKEN_FACTORY_ADDRESSES.map((factoryAddress) =>
+          [...new Map([
+            ...TOKEN_FACTORY_ADDRESSES.map((factoryAddress) => [factoryAddress.toRawString(), factoryAddress] as const),
+            ...(factoryInfo
+              ? [[Address.parse(factoryAddressInput.trim()).toRawString(), Address.parse(factoryAddressInput.trim())] as const]
+              : []),
+          ]).values()].map((factoryAddress) =>
             readLaunchedTokens(factoryAddress),
           ),
         );
-        const tokens = tokenLists.flat();
+        const tokens = [...new Map(
+          tokenLists.flat().map((token) => [token.poolAddress.toRawString(), token]),
+        ).values()];
         if (cancelled) return;
         setLaunchedTokens(tokens);
         setTokenListError("");
@@ -839,7 +880,7 @@ function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [createdLaunch?.active]);
+  }, [createdLaunch?.active, factoryInfo, factoryAddressInput]);
 
   const buy = async () => {
     if (!wallet || !onTestnet || !isTradable || !pool) return;
@@ -1441,7 +1482,7 @@ function App() {
     token.poolAddress.equals(activePoolAddress),
   ) ?? null;
   const selectedTokenLabel = selectedToken
-    ? `Launch #${selectedToken.nonce + 1n}`
+    ? `${selectedToken.name}${selectedToken.symbol && selectedToken.symbol !== selectedToken.name ? ` · ${selectedToken.symbol}` : ""}`
     : `Pool ${shortenedAddress(activePoolAddress.toString())}`;
   const buyAmountCoins = parseTonInput(buyAmount);
   const sellAmountCoins = parseTokenInput(sellAmount);
@@ -1681,7 +1722,7 @@ function App() {
                 </option>}
               {launchedTokens.map((token) => (
                 <option key={token.poolAddress.toRawString()} value={token.poolAddress.toString()}>
-                  Launch #{token.nonce + 1n} · {shortenedAddress(token.minterAddress.toString())}
+                  {token.name}{token.symbol && token.symbol !== token.name ? ` · ${token.symbol}` : ""} · CA {shortenedAddress(token.minterAddress.toString())}
                 </option>
               ))}
             </select>
