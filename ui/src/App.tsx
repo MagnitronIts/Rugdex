@@ -22,6 +22,9 @@ const MINTER_ADDRESS = Address.parse(
   "kQDqEVtx4mXRKdrvYPmcnKVX1t1KdrN674aXQzn9y3JwnFoW",
 );
 const FACTORY_ADDRESS = Address.parse(
+  "kQDd_G76cHJi0c0jcLv5lJGBsJp3qOikJBJxQ3GKTxhsMLUw",
+);
+const PREVIOUS_FACTORY_ADDRESS = Address.parse(
   "kQBuxqKAEygxRQ3fyHpVfV_tFX9Bjzyr39tq_7nwDQ-qP-E2",
 );
 const LEGACY_FACTORY_ADDRESS = Address.parse(
@@ -30,11 +33,7 @@ const LEGACY_FACTORY_ADDRESS = Address.parse(
 const OLDER_FACTORY_ADDRESS = Address.parse(
   "kQCMm8_wWpPGMrg0GYDLpQeyGh_wBaxL5aWW4IsTnxWOPzHM",
 );
-const TOKEN_FACTORY_ADDRESSES = [
-  FACTORY_ADDRESS,
-  LEGACY_FACTORY_ADDRESS,
-  OLDER_FACTORY_ADDRESS,
-];
+const TOKEN_FACTORY_ADDRESSES = [FACTORY_ADDRESS];
 const TEST_TON_WITHDRAWAL_ADDRESS = "0QAMhoqQYSKuIKdEM__8D-aud3kidRC9Qx41Sriq8AKCIpWV";
 const TEST_TON_WITHDRAWAL_WALLET = Address.parse(TEST_TON_WITHDRAWAL_ADDRESS);
 const TESTNET_CHAIN = "-3";
@@ -674,7 +673,15 @@ function App() {
   const [factoryAddressInput, setFactoryAddressInput] = useState(() => {
     const savedAddress = window.localStorage.getItem("rugdex.factoryAddress");
     try {
-      return savedAddress ? Address.parse(savedAddress).toString() : FACTORY_ADDRESS.toString();
+      const parsed = savedAddress ? Address.parse(savedAddress) : null;
+      if (
+        parsed &&
+        [PREVIOUS_FACTORY_ADDRESS, LEGACY_FACTORY_ADDRESS, OLDER_FACTORY_ADDRESS]
+          .some((legacy) => legacy.equals(parsed))
+      ) {
+        return FACTORY_ADDRESS.toString();
+      }
+      return parsed?.toString() ?? FACTORY_ADDRESS.toString();
     } catch {
       return FACTORY_ADDRESS.toString();
     }
