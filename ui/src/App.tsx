@@ -244,7 +244,7 @@ async function runGetMethod(
   account: Address,
   method: string,
   args: string[] = [],
-): Promise<(bigint | Cell)[]> {
+): Promise<(bigint | Cell | null)[]> {
   const query = new URLSearchParams();
   args.forEach((arg) => query.append("args", arg));
   const queryString = args.length > 0 ? `?${query.toString()}` : "";
@@ -279,6 +279,9 @@ async function runGetMethod(
     throw new Error(`Contract read failed with exit code ${result.exit_code}.`);
   }
   return result.stack.map((item) => {
+    if (item.type === "null") {
+      return null;
+    }
     if (item.type === "num" && typeof item.num === "string") {
       return parseTonApiInteger(item.num);
     }
@@ -289,7 +292,7 @@ async function runGetMethod(
   });
 }
 
-function stackNumber(values: (bigint | Cell)[], index: number): bigint {
+function stackNumber(values: (bigint | Cell | null)[], index: number): bigint {
   const value = values[index];
   if (typeof value !== "bigint") {
     throw new Error("Contract returned an unexpected value.");
@@ -297,7 +300,7 @@ function stackNumber(values: (bigint | Cell)[], index: number): bigint {
   return value;
 }
 
-function stackAddress(values: (bigint | Cell)[], index: number): Address {
+function stackAddress(values: (bigint | Cell | null)[], index: number): Address {
   const value = values[index];
   if (!(value instanceof Cell)) {
     throw new Error("Contract returned an unexpected address.");
@@ -305,7 +308,7 @@ function stackAddress(values: (bigint | Cell)[], index: number): Address {
   return value.beginParse().loadAddress();
 }
 
-function stackBoolean(values: (bigint | Cell)[], index: number): boolean {
+function stackBoolean(values: (bigint | Cell | null)[], index: number): boolean {
   return stackNumber(values, index) !== 0n;
 }
 
