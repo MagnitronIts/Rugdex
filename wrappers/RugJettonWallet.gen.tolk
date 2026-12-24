@@ -182,13 +182,14 @@ fun RugJettonWallet.sendSyncLoyaltyDetailed(
     newM: uint128,
     accA1: uint256,
     accA2: uint256,
+    newPending: coins,
     config: SendParams = {},
 ): SendResultList {
     val genericMsg = createMessage({
         bounce: config.bounce,
         value: config.value,
         dest: self.address,
-        body: SyncLoyaltyDetailed { queryId, newB, newM, accA1, accA2 },
+        body: SyncLoyaltyDetailed { queryId, newB, newM, accA1, accA2, newPending },
     });
     return net.send(from, genericMsg);
 }
@@ -240,6 +241,38 @@ fun RugJettonWallet.sendWalletUnlockSync(
         value: config.value,
         dest: self.address,
         body: WalletUnlockSync { queryId },
+    });
+    return net.send(from, genericMsg);
+}
+
+fun RugJettonWallet.sendEscrowBurnConfirmed(
+    self,
+    from: address,
+    queryId: uint64,
+    config: SendParams = {},
+): SendResultList {
+    val genericMsg = createMessage({
+        bounce: config.bounce,
+        value: config.value,
+        dest: self.address,
+        body: EscrowBurnConfirmed { queryId },
+    });
+    return net.send(from, genericMsg);
+}
+
+fun RugJettonWallet.sendEscrowAskToBurn(
+    self,
+    from: address,
+    queryId: uint64,
+    jettonAmount: coins,
+    sendExcessesTo: address?,
+    config: SendParams = {},
+): SendResultList {
+    val genericMsg = createMessage({
+        bounce: config.bounce,
+        value: config.value,
+        dest: self.address,
+        body: EscrowAskToBurn { queryId, jettonAmount, sendExcessesTo },
     });
     return net.send(from, genericMsg);
 }

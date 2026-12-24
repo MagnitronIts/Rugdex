@@ -10,7 +10,8 @@ const BPS_DENOM = 10000
 const AMM_FEE_BPS = 100 // 1% AMM fee retained in pool
 const SELL_FORFEIT_BPS = 3000 // 30% token forfeiture on closed/breach sell
 const GRAD_FEE_BPS = 500 // 5% TON graduation fee -> treasury
-const REWARD_SCALE = 1000000000000000000000000 // 10^24 scaling for (A1, A2)
+const REWARD_SCALE = 1000000000000000000000000 // 10^24 scaling for per-token rewards
+const REWARD_DUST = ONE_TOKEN // Sweep reward remnants below one whole token
 
 // Tier identifiers
 const TIER_LITE = 0

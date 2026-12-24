@@ -261,6 +261,7 @@ struct (0x52470301) PoolTransferLoyaltyPayload {
     accA1: uint256
     accA2: uint256
     eventRelTime: uint64
+    rewardCredit: coins
 }
 
 struct (0x52470302) GraduatedTransferConfirmed {
@@ -294,6 +295,7 @@ struct (0x52470307) SyncLoyaltyDetailed {
     newM: uint128
     accA1: uint256
     accA2: uint256
+    newPending: coins
 }
 
 // UnpairedEscrow messages

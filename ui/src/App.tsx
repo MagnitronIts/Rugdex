@@ -14,12 +14,19 @@ const MINTER_ADDRESS = Address.parse(
   "kQDqEVtx4mXRKdrvYPmcnKVX1t1KdrN674aXQzn9y3JwnFoW",
 );
 const FACTORY_ADDRESS = Address.parse(
-  "kQCcTi-95b-WmdlCkH_OAzabmt2mYx2Yr7YwoKP4Kf_iwsDZ",
+  "kQBuxqKAEygxRQ3fyHpVfV_tFX9Bjzyr39tq_7nwDQ-qP-E2",
 );
 const LEGACY_FACTORY_ADDRESS = Address.parse(
+  "kQCcTi-95b-WmdlCkH_OAzabmt2mYx2Yr7YwoKP4Kf_iwsDZ",
+);
+const OLDER_FACTORY_ADDRESS = Address.parse(
   "kQCMm8_wWpPGMrg0GYDLpQeyGh_wBaxL5aWW4IsTnxWOPzHM",
 );
-const TOKEN_FACTORY_ADDRESSES = [FACTORY_ADDRESS, LEGACY_FACTORY_ADDRESS];
+const TOKEN_FACTORY_ADDRESSES = [
+  FACTORY_ADDRESS,
+  LEGACY_FACTORY_ADDRESS,
+  OLDER_FACTORY_ADDRESS,
+];
 const TEST_TON_WITHDRAWAL_ADDRESS = "0QAMhoqQYSKuIKdEM__8D-aud3kidRC9Qx41Sriq8AKCIpWV";
 const TEST_TON_WITHDRAWAL_WALLET = Address.parse(TEST_TON_WITHDRAWAL_ADDRESS);
 const TESTNET_CHAIN = "-3";
@@ -564,7 +571,6 @@ async function readWalletState(
     throw new Error("The token wallet returned incomplete state.");
   }
   const holderBalance = stackNumber(loyalty, 0);
-  const holderAge = stackNumber(loyalty, 1);
   const accA1 = stackNumber(globals, 2);
   const accA2 = stackNumber(globals, 3);
   const debtA1 = stackNumber(loyalty, 2);
@@ -572,8 +578,12 @@ async function readWalletState(
   const deltaA1 = accA1 >= debtA1 ? accA1 - debtA1 : 0n;
   const deltaA2 = accA2 >= debtA2 ? accA2 - debtA2 : 0n;
   const term1 = holderBalance * deltaA1;
-  const term2 = holderAge * deltaA2;
-  const earned = term1 > term2 ? (term1 - term2) / REWARD_SCALE : 0n;
+  const term2 = stackNumber(loyalty, 1) * deltaA2;
+  const earned = accA2 === 0n
+    ? term1 / REWARD_SCALE
+    : term1 > term2
+      ? (term1 - term2) / REWARD_SCALE
+      : 0n;
   const claimable = stackNumber(loyalty, 4) + earned;
   return {
     address,
@@ -2028,7 +2038,7 @@ function App() {
                   Claim TON refund
                 </button>
               </div>
-              <p className="trade-note">Undistributed token rewards are allocated to eligible holders over future buys; the claimable amount is this wallet’s accrued share, capped by allocated rewards. Unclaimed rewards return to the pot when a holder sells. Refund claim is available only when this wallet has a recorded refund.</p>
+              <p className="trade-note">The token reward pot is undistributed until eligible holders receive rewards under the selected pool’s rules. Claimable rewards are this wallet’s accrued amount, capped by allocated rewards. Rewards are claimed per wallet; refunds are available only when this wallet has a recorded refund.</p>
             </article>
 
             <article className="details-card account-card">

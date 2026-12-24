@@ -33,6 +33,7 @@ struct PoolLoyaltyState {
     totalM: uint128
     accA1: uint256
     accA2: uint256
+    holderBalances: map<address, coins>
     refunds: map<address, coins>
 }
 
@@ -122,23 +123,14 @@ fun windowBreachFloor(tier: TierParams, idx: uint8): coins {
 
 fun calcEarnedReward(
     b: coins,
-    m: uint128,
     a1Debt: uint256,
-    a2Debt: uint256,
     accA1: uint256,
-    accA2: uint256,
 ): coins {
     if (b == 0) {
         return 0;
     }
     val dA1 = accA1 >= a1Debt ? accA1 - a1Debt : 0;
-    val dA2 = accA2 >= a2Debt ? accA2 - a2Debt : 0;
-    val term1 = b * dA1;
-    val term2 = (m as int) * dA2;
-    if (term1 <= term2) {
-        return 0;
-    }
-    return ((term1 - term2) / REWARD_SCALE) as coins;
+    return ((b * dA1) / REWARD_SCALE) as coins;
 }
 
 fun emptyForwardPayload(): ForwardPayloadRemainder {
@@ -469,6 +461,7 @@ fun onInternalMessage(in: InMessage) {
                 totalM: 0,
                 accA1: 0,
                 accA2: 0,
+                holderBalances: [],
                 refunds: [],
             };
             val initAddrs = InitPoolAddrs.fromCell(msg.addrs);
@@ -517,6 +510,13 @@ fun onInternalMessage(in: InMessage) {
             var loyalty = PoolLoyaltyState.fromCell(storage.loyalty!);
             val addrs = PoolAddresses.fromCell(storage.addrs!);
             val tier = getTierParams(storage.tierId)!;
+            val holderBalanceOpt = loyalty.holderBalances.get(in.senderAddress);
+            var existingHolderBalance: coins = 0;
+            if (holderBalanceOpt.isFound) {
+                existingHolderBalance = holderBalanceOpt.loadValue();
+            }
+            val isExistingHolder = existingHolderBalance > 0;
+            val marketCapBefore = calcSpotMarketCap(market.tonReserve, market.tokenReserve);
 
             val effectiveBuyInput = mulDivFloor(
                 msg.buyAmount as int,
@@ -541,31 +541,29 @@ fun onInternalMessage(in: InMessage) {
             market.buySeq += 1;
 
             val relNow = now >= storage.launchTime ? now - storage.launchTime : 0;
-
-            // Distribute reward pot proportionally to age-weighted existing holders
-            if (market.rewardPot > 0 && loyalty.totalB > 0 && relNow > 0) {
-                val weightSum = ((loyalty.totalB as int) * (relNow as int)) -
-                    (loyalty.totalM as int);
-                if (weightSum > 0) {
-                    val rel = mulDivFloor(
+            var rewardCredit: coins = 0;
+            val marketCapAfter = calcSpotMarketCap(market.tonReserve, market.tokenReserve);
+            if (
+                isExistingHolder && market.rewardPot > 0 && marketCapBefore > 0 &&
+                marketCapAfter > marketCapBefore
+            ) {
+                rewardCredit = min(
+                    market.rewardPot,
+                    mulDivFloor(
                         market.rewardPot as int,
-                        (msg.buyAmount as int) * (BPS_DENOM - AMM_FEE_BPS),
-                        (market.tonReserve as int) * BPS_DENOM,
-                    ) as coins;
-                    if (rel > 0) {
-                        val dA2 = mulDivFloor(rel as int, REWARD_SCALE, weightSum);
-                        if (dA2 > 0) {
-                            val dA1 = mulDivFloor(relNow as int, dA2, 1);
-                            val actualDist = mulDivFloor(weightSum, dA2, REWARD_SCALE) as coins;
-                            val dist = min(market.rewardPot, actualDist);
-                            loyalty.accA1 += dA1 as uint256;
-                            loyalty.accA2 += dA2 as uint256;
-                            market.rewardPot -= dist;
-                            market.allocatedRewards += dist;
-                            market.rewardDistributedTokens += dist;
-                        }
-                    }
+                        (marketCapAfter - marketCapBefore) as int,
+                        (marketCapBefore as int) * 2,
+                    ) as coins,
+                );
+                if (
+                    market.rewardPot <= REWARD_DUST ||
+                    market.rewardPot - rewardCredit <= REWARD_DUST
+                ) {
+                    rewardCredit = market.rewardPot;
                 }
+                market.rewardPot -= rewardCredit;
+                market.allocatedRewards += rewardCredit;
+                market.rewardDistributedTokens += rewardCredit;
             }
 
             loyalty.totalB += tokensOut;
@@ -574,6 +572,12 @@ fun onInternalMessage(in: InMessage) {
                 relNow as int,
                 1,
             ) as uint128;
+            loyalty
+                .holderBalances
+                .set(
+                    in.senderAddress,
+                    existingHolderBalance + tokensOut,
+                );
 
             val shouldGraduate = evaluateGate(mutate storage, mutate market, tier, true, now);
 
@@ -582,6 +586,7 @@ fun onInternalMessage(in: InMessage) {
                 accA1: loyalty.accA1,
                 accA2: loyalty.accA2,
                 eventRelTime: relNow,
+                rewardCredit,
             }.toCell();
 
             // Send tokens to buyer (leave msg.buyAmount + 0.02 TON for compute in pool)
@@ -795,22 +800,23 @@ fun onInternalMessage(in: InMessage) {
             // Commit AMM reserve updates
             market.tokenReserve += sellTokens;
             market.tonReserve -= tonOut;
-            market.rewardPot += pen;
 
             // Recycle seller's forfeited unclaimed rewards back into undistributed pot
             val earned = calcEarnedReward(
                 snap.b,
-                snap.m,
                 snap.a1Debt,
-                snap.a2Debt,
                 loyalty.accA1,
-                loyalty.accA2,
             );
             val forfeitedRewards = min(snap.pending + earned, market.allocatedRewards);
             market.allocatedRewards -= forfeitedRewards;
-            market.rewardPot += forfeitedRewards;
 
-            // Reset seller age to 0 on remaining principal
+            // The forfeiting seller's unclaimed rewards are split with the token penalty.
+            val totalForfeit = pen + forfeitedRewards;
+            val holderShare = totalForfeit / 2;
+            val buyShare = totalForfeit - holderShare;
+            market.rewardPot += buyShare;
+
+            // Reset seller loyalty on remaining principal before allocating the holder share.
             val relNow = now >= storage.launchTime ? now - storage.launchTime : 0;
             val newB: coins = snap.b >= requested ? snap.b - requested : 0;
             val newM: uint128 = (newB as uint128) * (relNow as uint128);
@@ -819,6 +825,41 @@ fun onInternalMessage(in: InMessage) {
                 : (0 as coins);
             loyalty.totalB = prevTotalB + newB;
             loyalty.totalM = (loyalty.totalM >= snap.m ? loyalty.totalM - snap.m : 0) + newM;
+            if (newB > 0) {
+                loyalty.holderBalances.set(seller, newB);
+            } else {
+                loyalty.holderBalances.delete(seller);
+            }
+
+            var sellerRewardCredit: coins = 0;
+            if (holderShare > 0 && loyalty.totalB > 0) {
+                val rewardPerToken = mulDivFloor(
+                    holderShare as int,
+                    REWARD_SCALE,
+                    loyalty.totalB as int,
+                );
+                if (rewardPerToken > 0) {
+                    val actualDist = mulDivFloor(
+                        loyalty.totalB as int,
+                        rewardPerToken,
+                        REWARD_SCALE,
+                    ) as coins;
+                    loyalty.accA1 += rewardPerToken as uint256;
+                    market.allocatedRewards += actualDist;
+                    market.rewardDistributedTokens += actualDist;
+                    sellerRewardCredit = mulDivFloor(
+                        newB as int,
+                        rewardPerToken,
+                        REWARD_SCALE,
+                    ) as coins;
+                    market.rewardPot += holderShare - actualDist;
+                } else {
+                    market.rewardPot += holderShare;
+                }
+            } else {
+                // There is nobody left to receive the immediate holder half.
+                market.rewardPot += holderShare;
+            }
 
             if (breach) {
                 storage.phase = PHASE_CLOSED;
@@ -852,6 +893,7 @@ fun onInternalMessage(in: InMessage) {
                     newM,
                     accA1: loyalty.accA1,
                     accA2: loyalty.accA2,
+                    newPending: sellerRewardCredit,
                 },
             }).send(SEND_MODE_PAY_FEES_SEPARATELY);
 
@@ -881,11 +923,8 @@ fun onInternalMessage(in: InMessage) {
 
             val earned = calcEarnedReward(
                 snap.b,
-                snap.m,
                 snap.a1Debt,
-                snap.a2Debt,
                 loyalty.accA1,
-                loyalty.accA2,
             );
             val claimable = min(snap.pending + earned, market.allocatedRewards);
             assert (claimable > 0) throw Errors.NoRewardsAvailable;
@@ -896,6 +935,12 @@ fun onInternalMessage(in: InMessage) {
             market.allocatedRewards -= claimable;
             loyalty.totalB += claimable;
             loyalty.totalM += (claimable as uint128) * (relNow as uint128);
+            val holderBalanceOpt = loyalty.holderBalances.get(msg.holder);
+            var holderBalance: coins = 0;
+            if (holderBalanceOpt.isFound) {
+                holderBalance = holderBalanceOpt.loadValue();
+            }
+            loyalty.holderBalances.set(msg.holder, holderBalance + claimable);
 
             storage.market = market.toCell();
             storage.loyalty = loyalty.toCell();
@@ -906,6 +951,7 @@ fun onInternalMessage(in: InMessage) {
                 accA1: loyalty.accA1,
                 accA2: loyalty.accA2,
                 eventRelTime: relNow,
+                rewardCredit: 0,
             }.toCell();
 
             sendTokensFromPool(

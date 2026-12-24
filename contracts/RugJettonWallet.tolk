@@ -50,23 +50,14 @@ fun RugWalletStorage.save(self) {
 
 fun calcEarned(
     b: coins,
-    m: uint128,
     a1Debt: uint256,
-    a2Debt: uint256,
     accA1: uint256,
-    accA2: uint256,
 ): coins {
     if (b == 0) {
         return 0;
     }
     val dA1 = accA1 >= a1Debt ? accA1 - a1Debt : 0;
-    val dA2 = accA2 >= a2Debt ? accA2 - a2Debt : 0;
-    val term1 = b * dA1;
-    val term2 = (m as int) * dA2;
-    if (term1 <= term2) {
-        return 0;
-    }
-    return ((term1 - term2) / REWARD_SCALE) as coins;
+    return ((b * dA1) / REWARD_SCALE) as coins;
 }
 
 fun executeOutgoingTransfer(
@@ -177,18 +168,15 @@ fun onInternalMessage(in: InMessage) {
 
                         val earned = calcEarned(
                             loyalty.loyaltyB,
-                            loyalty.loyaltyM,
                             loyalty.a1Debt,
-                            loyalty.a2Debt,
                             lp.accA1,
-                            lp.accA2,
                         );
                         if (lp.kind == 2) {
                             // Claim payout: principal keeps its loyaltyM; claimed tokens start at eventRelTime
                             loyalty.pendingReward = 0;
                             loyalty.inFlightOp = false;
                         } else {
-                            loyalty.pendingReward += earned;
+                            loyalty.pendingReward += earned + lp.rewardCredit;
                         }
                         loyalty.loyaltyB += msg.jettonAmount;
                         loyalty.loyaltyM += (msg.jettonAmount as uint128) *
@@ -400,7 +388,7 @@ fun onInternalMessage(in: InMessage) {
             loyalty.loyaltyM = msg.newM;
             loyalty.a1Debt = msg.accA1;
             loyalty.a2Debt = msg.accA2;
-            loyalty.pendingReward = 0;
+            loyalty.pendingReward = msg.newPending;
             loyalty.inFlightOp = false;
             storage.loyalty = loyalty.toCell();
             storage.save();

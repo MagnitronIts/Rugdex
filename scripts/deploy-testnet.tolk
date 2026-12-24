@@ -76,6 +76,10 @@ fun main() {
         println("Using existing launchpad factory at {}", launchpad.address);
     }
 
+    if (!scripts.isContractDeployed(launchpad.address)) {
+        Assert.fail("Launchpad factory deployment did not appear on the selected network");
+    }
+
     println("Testnet DeDust mock factory: {}", dedustFactory.address);
     println("Testnet mock native vault: {}", nativeVaultAddress);
     println("Testnet launchpad factory: {}", launchpad.address);

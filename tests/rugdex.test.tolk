@@ -287,7 +287,7 @@ get fun `test pre-graduation transfer lock and closed sell forfeit`() {
     expect(b1Wallet.getWalletData().jettonBalance).toEqual(b1Bal);
     expect(b1Wallet.getLoyaltyData().inFlightOp).toEqual(false);
 
-    // Sell half of Buyer1's tokens while PHASE_LOCKED -> 30% forfeited to rewardPot!
+    // Sell half of Buyer1's tokens while PHASE_LOCKED -> split the 30% forfeiture.
     val sellAmount = b1Bal / 2;
     val (qTonOut, qPen, qBreach) = pool.getQuoteSell(sellAmount);
     expect(qBreach).toEqual(false);
@@ -322,10 +322,12 @@ get fun `test pre-graduation transfer lock and closed sell forfeit`() {
         _,
         _,
         potAfter,
-        _,
+        allocAfter,
         _,
     ) = pool.getPoolState();
-    expect(potAfter).toEqual(qPen);
+    expect(potAfter + allocAfter).toEqual(qPen);
+    expect(potAfter).toBeLess(qPen);
+    expect(allocAfter).toBeGreater(0);
 }
 
 get fun `test sell rejection reverts balance and loyalty cleanly`() {
@@ -393,10 +395,11 @@ get fun `test sell rejection reverts balance and loyalty cleanly`() {
     expect(potAfter).toEqual(potBefore);
 }
 
-get fun `test loyalty reward accrual and claim`() {
+get fun `test holder and existing-holder-buy reward allocations`() {
     val env = setupEnv();
     val creator = testing.treasury("creator");
     val holder = testing.treasury("holder");
+    val holder2 = testing.treasury("holder2");
     val seller = testing.treasury("seller");
     val buyer2 = testing.treasury("buyer2");
 
@@ -411,6 +414,14 @@ get fun `test loyalty reward accrual and claim`() {
         testing.getNow() + 60,
         { value: 50 * ONE_TON + BUY_EXECUTION_GAS },
     );
+    pool.sendBuyTokens(
+        holder2.address,
+        36,
+        25 * ONE_TON,
+        1,
+        testing.getNow() + 60,
+        { value: 25 * ONE_TON + BUY_EXECUTION_GAS },
+    );
     // Seller buys 50 TON and immediately sells while locked -> creates rewardPot
     pool.sendBuyTokens(
         seller.address,
@@ -423,6 +434,7 @@ get fun `test loyalty reward accrual and claim`() {
 
     val sellerWallet = getWallet(minter, seller.address);
     val sellerBal = sellerWallet.getWalletData().jettonBalance;
+    val (_, qPen, _) = pool.getQuoteSell(sellerBal);
     sellerWallet.sendAskToTransfer(
         seller.address,
         32,
@@ -448,10 +460,33 @@ get fun `test loyalty reward accrual and claim`() {
     ) = pool.getPoolState();
     expect(potBefore).toBeGreater(0);
 
-    // Advance time by 600s so holder ages
-    testing.setNow(testing.getNow() + 600);
+    val (
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        potAfterForfeit,
+        allocatedAfterForfeit,
+        _,
+    ) = pool.getPoolState();
+    expect(potAfterForfeit + allocatedAfterForfeit).toEqual(qPen);
+    expect(allocatedAfterForfeit).toBeGreater(0);
+    expect(allocatedAfterForfeit).toBeGreater(qPen / 2 - ONE_TOKEN);
+    expect(allocatedAfterForfeit).toBeLess(qPen / 2 + ONE_TOKEN);
 
-    // Buyer2 buys 50 TON -> distributes part of rewardPot into (accA1, accA2)
+    val holderWallet = getWallet(minter, holder.address);
+    val holder2Wallet = getWallet(minter, holder2.address);
+    val holderBalance = holderWallet.getLoyaltyData().loyaltyB;
+    val holder2Balance = holder2Wallet.getLoyaltyData().loyaltyB;
+    val (_, _, accA1AfterForfeit, accA2AfterForfeit, _) = pool.getLoyaltyGlobals();
+    expect(accA2AfterForfeit).toEqual(0);
+    val holderShare = (holderBalance * accA1AfterForfeit) / REWARD_SCALE;
+    val holder2Share = (holder2Balance * accA1AfterForfeit) / REWARD_SCALE;
+    expect(holderShare).toBeGreater(holder2Share);
+
+    // A first-time buyer becomes a holder but does not earn this buy's reward.
     pool.sendBuyTokens(
         buyer2.address,
         33,
@@ -460,7 +495,7 @@ get fun `test loyalty reward accrual and claim`() {
         testing.getNow() + 60,
         { value: 50 * ONE_TON + BUY_EXECUTION_GAS },
     );
-
+    expect(getWallet(minter, buyer2.address).getLoyaltyData().pendingReward).toEqual(0);
     val (
         _,
         _,
@@ -468,29 +503,69 @@ get fun `test loyalty reward accrual and claim`() {
         _,
         _,
         _,
-        potAfter,
+        potAfterNewBuyer,
+        _,
+        _,
+    ) = pool.getPoolState();
+    expect(potAfterNewBuyer).toEqual(potAfterForfeit);
+
+    // A wallet that already held tokens earns half the market-cap growth percentage
+    // from the remaining buy reward reserve.
+    val marketCapBeforeBuy = pool.getSpotMarketCap();
+    val holderRewardBeforeBuy = potAfterNewBuyer;
+    pool.sendBuyTokens(
+        holder.address,
+        34,
+        50 * ONE_TON,
+        1,
+        testing.getNow() + 60,
+        { value: 50 * ONE_TON + BUY_EXECUTION_GAS },
+    );
+    val marketCapAfterBuy = pool.getSpotMarketCap();
+    val expectedBuyReward = (holderRewardBeforeBuy * (marketCapAfterBuy - marketCapBeforeBuy)) /
+        (marketCapBeforeBuy * 2);
+    val (
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        potAfterHolderBuy,
         allocAfter,
         _,
     ) = pool.getPoolState();
+    expect(holderRewardBeforeBuy - potAfterHolderBuy).toEqual(expectedBuyReward);
+    expect(allocAfter).toEqual(allocatedAfterForfeit + expectedBuyReward);
+    expect(holderWallet.getLoyaltyData().pendingReward).toEqual(holderShare + expectedBuyReward);
+
+    // Both prior holders can claim their balance-proportional share.
     val (_, _, _, _, distTotal) = pool.getLoyaltyGlobals();
-    expect(potAfter).toBeLess(potBefore);
-    expect(allocAfter).toBeGreater(0);
     expect(distTotal).toEqual(allocAfter);
 
-    // Holder claims rewards
-    val holderWallet = getWallet(minter, holder.address);
     val balBeforeClaim = holderWallet.getWalletData().jettonBalance;
     holderWallet.sendWalletClaimRewards(
         holder.address,
-        34,
+        35,
         { value: CLAIM_EXECUTION_GAS + grams("0.1") },
     );
 
     val balAfterClaim = holderWallet.getWalletData().jettonBalance;
-    expect(balAfterClaim).toBeGreater(balBeforeClaim);
+    expect(balAfterClaim - balBeforeClaim).toEqual(holderShare + expectedBuyReward);
     expect(holderWallet.getLoyaltyData().inFlightOp).toEqual(false);
     expect(holderWallet.getLoyaltyData().pendingReward).toEqual(0);
     expect(holderWallet.getLoyaltyData().loyaltyB).toEqual(balAfterClaim);
+
+    val holder2BalBeforeClaim = holder2Wallet.getWalletData().jettonBalance;
+    holder2Wallet.sendWalletClaimRewards(
+        holder2.address,
+        37,
+        { value: CLAIM_EXECUTION_GAS + grams("0.1") },
+    );
+    expect(
+        holder2Wallet.getWalletData().jettonBalance - holder2BalBeforeClaim,
+    ).toEqual(holder2Share);
+    expect(holder2Wallet.getLoyaltyData().pendingReward).toEqual(0);
 }
 
 get fun `test progressive selling floors and hold gates`() {
@@ -643,6 +718,17 @@ get fun `test progressive selling floors and hold gates`() {
     expect(isBreach).toEqual(true);
     expect(qPenBreach).toBeGreater(0);
     expect(qOutBreach).toBeGreater(0);
+    val (
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        potBeforeSell,
+        allocatedBeforeSell,
+        _,
+    ) = pool.getPoolState();
 
     buyerWallet.sendAskToTransfer(
         buyer.address,
@@ -664,12 +750,14 @@ get fun `test progressive selling floors and hold gates`() {
         _,
         _,
         pot5,
-        _,
+        allocatedAfterSell,
         _,
     ) = pool.getPoolState();
     expect(p5).toEqual(PHASE_CLOSED);
     expect(w5).toEqual(2);
-    expect(pot5).toEqual(qPenBreach);
+    expect(pot5 + allocatedAfterSell).toEqual(
+        potBeforeSell + allocatedBeforeSell + qPenBreach,
+    );
 }
 
 get fun `test full graduation to dedust escrow burn lp lock and post-graduation unlock`() {
