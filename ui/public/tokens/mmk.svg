@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">MMK token</title>
+  <desc id="description">A mint and electric blue MMK monogram on a midnight teal background.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#102d36"/>
+      <stop offset="1" stop-color="#07131d"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#b5ffe2"/>
+      <stop offset=".52" stop-color="#44d6c6"/>
+      <stop offset="1" stop-color="#58aaff"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#43e0d0" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#43e0d0" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="240" r="205" fill="url(#halo)"/>
+  <path d="M256 57 426 155v170L256 423 86 325V155L256 57Z" fill="none" stroke="#78eee0" stroke-opacity=".22" stroke-width="3"/>
+  <path d="M144 318V172h42l70 91 70-91h42v146h-43v-81l-69 87-69-87v81h-43Z" fill="url(#mark)"/>
+  <path d="m256 101 11 23 25 3-18 17 5 25-23-12-23 12 5-25-18-17 25-3 11-23Z" fill="#c6fff0"/>
+  <text x="256" y="389" fill="#d7f9f4" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" letter-spacing="10" text-anchor="middle">MMK</text>
+</svg>

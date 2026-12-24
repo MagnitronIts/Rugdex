@@ -1,0 +1,7 @@
+{
+  "name": "mmk",
+  "symbol": "MMK",
+  "description": "A testnet token launched on Rugdex.",
+  "image": "https://magnitronits.github.io/Rugdex/tokens/mmk.svg",
+  "decimals": "9"
+}
