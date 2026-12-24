@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">MARI token</title>
+  <desc id="description">A coral and apricot four-petal star over a midnight blue field.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#24213e"/>
+      <stop offset="1" stop-color="#0b1021"/>
+    </linearGradient>
+    <linearGradient id="petal" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ffd48a"/>
+      <stop offset=".55" stop-color="#ff8c79"/>
+      <stop offset="1" stop-color="#d95991"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ff8c79" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#ff8c79" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#background)"/>
+  <circle cx="256" cy="232" r="202" fill="url(#glow)"/>
+  <circle cx="256" cy="226" r="155" fill="none" stroke="#ffba9a" stroke-opacity=".2" stroke-width="2" stroke-dasharray="2 12"/>
+  <g fill="url(#petal)" stroke="#ffe2b6" stroke-opacity=".65" stroke-width="3">
+    <path d="M256 102c42 42 42 86 0 128-42-42-42-86 0-128Z"/>
+    <path d="M380 226c-42 42-86 42-128 0 42-42 86-42 128 0Z"/>
+    <path d="M256 350c-42-42-42-86 0-128 42 42 42 86 0 128Z"/>
+    <path d="M132 226c42-42 86-42 128 0-42 42-86 42-128 0Z"/>
+  </g>
+  <circle cx="256" cy="226" r="28" fill="#fff0c9"/>
+  <circle cx="256" cy="226" r="11" fill="#ef6e83"/>
+  <path d="M154 390h204" stroke="#ffba9a" stroke-opacity=".45" stroke-width="2"/>
+  <text x="256" y="432" fill="#fff0e1" font-family="Arial, Helvetica, sans-serif" font-size="29" font-weight="700" letter-spacing="12" text-anchor="middle">MARI</text>
+</svg>
