@@ -1,0 +1,7 @@
+{
+  "name": "t33",
+  "symbol": "T33",
+  "description": "A testnet token launched on Rugdex.",
+  "image": "https://magnitronits.github.io/Rugdex/tokens/rugt.svg",
+  "decimals": "9"
+}
